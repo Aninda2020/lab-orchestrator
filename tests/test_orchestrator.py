@@ -1575,6 +1575,165 @@ class TestV020Features(unittest.TestCase):
         ok = core.normalize_spec(dict(base, pip_packages=["numpy>=1.26", "scikit-learn[all]"], required_tools=["/opt/My Tools/bin/x"]))
         self.assertEqual(ok["required_tools"], ["/opt/My Tools/bin/x"])
 
+    def test_unrecognized_target_app_honors_declared_auditor_family_and_shell_cannot_clear_same_family(self) -> None:
+        # P1 #1: target_app="Review tool" counts as external so honest auditor_family="claude" blocks on Claude author
+        self.assertEqual(
+            core._infer_model_family("03_qc", {"task_id": "q", "backend": "external_handoff", "target_app": "Review tool"}, {}),
+            "external",
+        )
+        self.assertEqual(core._normalize_family("Opus 5"), "claude")
+        self.assertEqual(core._normalize_family("Sonnet"), "claude")
+        self.assertEqual(core._normalize_family("Gemini auditing Claude work"), "external")
+        self.assertEqual(core._normalize_family(["claude"]), "external")
+
+        run_dir = self.root / "_orchestration" / "p1_xm"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        q_ext = run_dir / "03_qc" / "q.json"
+        q_ext.write_text(json.dumps({
+            "auditor_family": "claude",
+            "audited_tasks": ["sc"],
+            "overall_status": "pass",
+            "claims": [{"claim": "c", "verdict": "supported"}],
+        }), encoding="utf-8")
+        spec = core.normalize_spec({
+            "campaign_name": "p1_declared",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{"task_id": "sc", "backend": "claude_cli", "prompt": "x"}],
+                "03_qc": [{"task_id": "q", "backend": "external_handoff", "target_app": "Review tool", "prompt": "a", "output_file": str(q_ext)}],
+            },
+        })
+        state = core.make_initial_state(spec, "p1_xm", run_dir, "foreground")
+        state["tasks"]["q"]["output_files"] = [str(q_ext)]
+        core.atomic_write_json(run_dir / "spec.json", spec)
+        core.atomic_write_json(run_dir / "state.json", state)
+        core.CampaignRunner(run_dir)._aggregate_qc_summary()
+        summary = core.read_json(run_dir / "03_qc" / "qc_summary.json")
+        self.assertEqual(summary["audits"][0]["auditor_family"], "claude")
+        self.assertTrue(any("same_model_family_audit" in b["reason"] for b in summary["blocking"]))
+
+        # P1 #3: agy auditor + shell check on agy work must still block (both preflight and runtime)
+        q_sh = run_dir / "03_qc" / "qs.json"
+        q_sh.write_text(json.dumps({
+            "audited_tasks": ["sg"],
+            "overall_status": "pass",
+            "claims": [{"claim": "c", "verdict": "supported"}],
+        }), encoding="utf-8")
+        q_ag = run_dir / "03_qc" / "qa.json"
+        q_ag.write_text(q_sh.read_text(encoding="utf-8"), encoding="utf-8")
+        spec_xm4 = core.normalize_spec({
+            "campaign_name": "p1_xm4",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{"task_id": "sg", "backend": "agy", "prompt": "x"}],
+                "03_qc": [
+                    {"task_id": "qa", "backend": "agy", "prompt": "a", "output_file": str(q_ag)},
+                    {"task_id": "qs", "backend": "shell", "command": [sys.executable, "-c", "print(1)"], "output_file": str(q_sh)},
+                ],
+            },
+        })
+        rep = core.run_preflight(spec=spec_xm4, require_tmux=False)
+        self.assertTrue(any(c["name"] == "cross_model_qc" and c["blocking"] for c in rep["checks"]))
+        state_xm4 = core.make_initial_state(spec_xm4, "p1_xm", run_dir, "foreground")
+        state_xm4["tasks"]["qa"]["output_files"] = [str(q_ag)]
+        state_xm4["tasks"]["qs"]["output_files"] = [str(q_sh)]
+        core.atomic_write_json(run_dir / "spec.json", spec_xm4)
+        core.atomic_write_json(run_dir / "state.json", state_xm4)
+        core.CampaignRunner(run_dir)._aggregate_qc_summary()
+        summary_xm4 = core.read_json(run_dir / "03_qc" / "qc_summary.json")
+        self.assertTrue(any("same_model_family_audit" in b["reason"] for b in summary_xm4["blocking"]))
+
+    def test_spec_edit_cannot_relabel_old_audit_and_new_auditor_syncs_on_resume(self) -> None:
+        run_dir = self.root / "_orchestration" / "p1_xmedit"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        q_file = run_dir / "03_qc" / "q.json"
+        q_file.write_text(json.dumps({
+            "audited_tasks": ["sg"],
+            "overall_status": "pass",
+            "claims": [{"claim": "c", "verdict": "supported"}],
+        }), encoding="utf-8")
+        spec = core.normalize_spec({
+            "campaign_name": "p1_xmedit",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{"task_id": "sg", "backend": "agy", "prompt": "x"}],
+                "03_qc": [{"task_id": "q", "backend": "agy", "prompt": "a", "output_file": str(q_file)}],
+            },
+        })
+        state = core.make_initial_state(spec, "p1_xmedit", run_dir, "foreground")
+        state["tasks"]["q"]["status"] = "done"
+        state["tasks"]["q"]["executed_backend"] = "agy"
+        state["tasks"]["q"]["executed_family"] = "gemini"
+        state["tasks"]["q"]["output_files"] = [str(q_file)]
+        # Edit spec.json backend to claude_cli AND add a brand-new auditor q2
+        spec["stages"]["03_qc"][0]["backend"] = "claude_cli"
+        spec["stages"]["03_qc"].append({"task_id": "q2", "backend": "claude_cli", "prompt": "b", "output_file": "03_qc/q2.json"})
+        core.atomic_write_json(run_dir / "spec.json", spec)
+        core.atomic_write_json(run_dir / "state.json", state)
+
+        runner = core.CampaignRunner(run_dir, resume=True)
+        # P2 #2: q2 synced into state without KeyError
+        self.assertIn("q2", runner.state["tasks"])
+        self.assertEqual(runner.state["tasks"]["q2"]["status"], "pending")
+        # P1 #2: q is invalidated because executed_backend ('agy') != spec backend ('claude_cli')
+        self.assertFalse(runner._task_outputs_valid(spec["stages"]["03_qc"][0]))
+        # Even if _aggregate_qc_summary runs directly, recorded executed_family ('gemini') is preserved
+        runner._aggregate_qc_summary()
+        summary = core.read_json(run_dir / "03_qc" / "qc_summary.json")
+        self.assertEqual(summary["audits"][0]["auditor_family"], "gemini")
+
+    def test_p2_relative_paths_version_check_nan_and_exact_task_boundary(self) -> None:
+        # P2 #1: relative raw_data_paths and ./script resolved against project_dir
+        proj = self.root / "relproj"
+        (proj / "data").mkdir(parents=True)
+        (proj / "data" / "x.tsv").write_text("1", encoding="utf-8")
+        (proj / "go.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        spec_rel = core.normalize_spec({
+            "campaign_name": "rel_test",
+            "project_dir": str(proj),
+            "raw_data_paths": ["data/x.tsv"],
+            "stages": {"02_scientists": [{"task_id": "s1", "backend": "shell", "command": ["./go.sh"]}]},
+        })
+        rep = core.run_preflight(spec=spec_rel, require_tmux=False)
+        self.assertTrue(rep["ok"], rep["checks"])
+
+        # P2 #8: NaN / inf rejected
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                core.normalize_spec({
+                    "project_dir": str(proj),
+                    "max_retry_minutes": bad,
+                    "stages": {"02_scientists": [{"task_id": "s1", "backend": "shell", "command": ["true"]}]},
+                })
+
+        # P2 #9: pip version constraint check
+        self.assertFalse(core._check_pip_package("pip<1"))
+        self.assertTrue(core._check_pip_package("pip>=1"))
+
+        # P2 #5: exact task boundary matching ('fit' must not match 'fit2')
+        run_dir = self.root / "_orchestration" / "p2_bound"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        spec_b = core.normalize_spec({
+            "campaign_name": "p2_bound",
+            "project_dir": str(proj),
+            "stages": {
+                "02_scientists": [
+                    {"task_id": "fit", "backend": "shell", "command": ["true"]},
+                    {"task_id": "fit2", "backend": "shell", "command": ["true"]},
+                ],
+                "03_qc": [{"task_id": "q", "backend": "shell", "command": ["true"]}],
+            },
+        })
+        st_b = core.make_initial_state(spec_b, "p2_bound", run_dir, "foreground")
+        core.atomic_write_json(run_dir / "spec.json", spec_b)
+        core.atomic_write_json(run_dir / "state.json", st_b)
+        runner_b = core.CampaignRunner(run_dir)
+        flagged = runner_b._select_flagged_stage2_tasks([{"task_id": "q", "reason": "verdict=unsupported", "claim": "fit2 slope wrong"}])
+        self.assertEqual(flagged, {"fit2"})
+
 
 if __name__ == "__main__":
     unittest.main()

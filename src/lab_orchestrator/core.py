@@ -20,6 +20,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import random
 import re
@@ -75,14 +76,24 @@ def resolve_agy_model(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) ->
     return model
 
 
+_CLAUDE_FAM_RE = re.compile(r"(?<![a-z])(?:claude|anthropic|opus|sonnet|haiku)(?![a-z])", re.IGNORECASE)
+_GEMINI_FAM_RE = re.compile(r"(?<![a-z])(?:gemini|antigravity)(?![a-z])", re.IGNORECASE)
+
+
 def _normalize_family(value: Any, default: str = "external") -> str:
-    """Map a free-text family label (e.g. 'Claude-Opus-5', 'Gemini in Antigravity') to 'claude' or 'gemini'."""
-    s = str(value or "").strip().lower()
+    """Map a free-text family label (e.g. 'Claude-Opus-5', 'Opus 5', 'Gemini in Antigravity') to 'claude' or 'gemini'."""
+    if not isinstance(value, str):
+        return default
+    s = value.strip().lower()
     if not s:
         return default
-    if "claude" in s or "anthropic" in s:
+    is_claude = bool(_CLAUDE_FAM_RE.search(s))
+    is_gemini = bool(_GEMINI_FAM_RE.search(s))
+    if is_claude and is_gemini:
+        return default
+    if is_claude:
         return "claude"
-    if "gemini" in s or "antigravity" in s:
+    if is_gemini:
         return "gemini"
     return s
 
@@ -92,6 +103,7 @@ def _infer_model_family(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) 
 
     `agy` and `claude_cli` tasks are always classified from the backend and model, so a spec cannot
     relabel them. `model_family` is honoured only for `shell` and `external_handoff` tasks.
+    Any unrecognized `target_app` on `external_handoff` counts as `'external'`.
     """
     backend = task.get("backend")
     if backend == "agy":
@@ -106,8 +118,9 @@ def _infer_model_family(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) 
         return _normalize_family(explicit, "shell")
     if backend == "external_handoff":
         if isinstance(explicit, str) and explicit.strip():
-            return _normalize_family(explicit)
-        return _normalize_family(task.get("target_app"), "external")
+            return _normalize_family(explicit, "external")
+        norm_target = _normalize_family(task.get("target_app"), "external")
+        return norm_target if norm_target in ("claude", "gemini") else "external"
     return "unknown"
 
 
@@ -465,14 +478,26 @@ def _is_checkpoint_filename(path: Path) -> bool:
 
 
 def _get_boot_id() -> Optional[str]:
-    """Return Linux /proc/sys/kernel/random/boot_id to prevent cross-reboot PID/PGID reuse kills."""
+    """Return Linux boot_id or macOS kern.boottime to prevent cross-reboot PID/PGID reuse kills."""
     boot_path = Path("/proc/sys/kernel/random/boot_id")
-    if not boot_path.exists():
-        return None
-    try:
-        return boot_path.read_text(encoding="utf-8", errors="replace").strip() or None
-    except Exception:
-        return None
+    if boot_path.exists():
+        try:
+            return boot_path.read_text(encoding="utf-8", errors="replace").strip() or None
+        except Exception:
+            return None
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "kern.boottime"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            pass
+    return None
 
 
 def _pgid_matches_token(pgid: int, proc_token: str) -> bool:
@@ -572,21 +597,38 @@ def _archive_file(path: Path, stage_dir: Path) -> Optional[Path]:
 
 
 def _get_pid_starttime(pid: Optional[int]) -> Optional[str]:
-    """Return Linux /proc/<pid>/stat starttime (field 22) to guard against PID reuse."""
-    if not pid or pid <= 0:
+    """Return Linux /proc/<pid>/stat starttime (field 22), or POSIX `ps -o lstart=` when /proc is unavailable."""
+    if not pid or pid <= 0 or os.name != "posix":
         return None
     stat_path = Path(f"/proc/{pid}/stat")
-    if not stat_path.exists():
+    if stat_path.exists():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen == -1:
+                return None
+            fields = raw[rparen + 2 :].split()
+            return fields[19] if len(fields) > 19 else None
+        except Exception:
+            return None
+    if Path("/proc").is_dir():
+        return None
+    ps_bin = shutil.which("ps")
+    if not ps_bin:
         return None
     try:
-        raw = stat_path.read_text(encoding="utf-8", errors="replace")
-        rparen = raw.rfind(")")
-        if rparen == -1:
-            return None
-        fields = raw[rparen + 2 :].split()
-        return fields[19] if len(fields) > 19 else None
+        proc = subprocess.run(
+            [ps_bin, "-o", "lstart=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode == 0:
+            val = proc.stdout.strip()
+            return val or None
     except Exception:
-        return None
+        pass
+    return None
 
 
 def _terminate_verified_pgid(
@@ -605,21 +647,22 @@ def _terminate_verified_pgid(
 
     target_pgid: Optional[int] = None
     if pid and pid > 0 and is_pid_alive(pid):
-        if Path("/proc").is_dir():
+        if os.name == "posix":
             cur_start = _get_pid_starttime(pid)
-            if not expected_starttime or cur_start != expected_starttime:
+            if not expected_starttime or not cur_start or cur_start != expected_starttime:
                 return
         try:
             target_pgid = pgid or os.getpgid(pid)
         except Exception:
             target_pgid = pgid
     elif pgid and pgid > 0 and _pgid_alive(pgid):
-        # Session leader already exited: only kill surviving process group if boot_id & task env token match
-        if Path("/proc").is_dir():
-            if not cur_boot or expected_boot_id != cur_boot or not proc_token:
-                return
-            if not _pgid_matches_token(pgid, proc_token):
-                return
+        # Session leader already exited: only kill surviving process group when /proc token check succeeds
+        if not Path("/proc").is_dir():
+            return
+        if not cur_boot or expected_boot_id != cur_boot or not proc_token:
+            return
+        if not _pgid_matches_token(pgid, proc_token):
+            return
         target_pgid = pgid
     else:
         return
@@ -656,7 +699,7 @@ def _terminate_verified_pgid(
         except Exception:
             pass
     elif pid and is_pid_alive(pid):
-        if Path("/proc").is_dir() and expected_starttime and _get_pid_starttime(pid) != expected_starttime:
+        if os.name == "posix" and (not expected_starttime or _get_pid_starttime(pid) != expected_starttime):
             return
         try:
             os.kill(pid, signal.SIGKILL)
@@ -692,8 +735,10 @@ def _terminate_verified_pid(
     cur_boot = _get_boot_id()
     if cur_boot and expected_boot_id and expected_boot_id != cur_boot:
         return
-    if Path("/proc").is_dir() and (not expected_starttime or _get_pid_starttime(pid) != expected_starttime):
-        return
+    if os.name == "posix":
+        cur_start = _get_pid_starttime(pid)
+        if not expected_starttime or not cur_start or cur_start != expected_starttime:
+            return
     if send_term:
         try:
             os.kill(pid, signal.SIGTERM)
@@ -704,7 +749,7 @@ def _terminate_verified_pid(
         if not is_pid_alive(pid) or _pid_is_zombie(pid):
             return
         time.sleep(0.1)
-    if Path("/proc").is_dir() and _get_pid_starttime(pid) != expected_starttime:
+    if os.name == "posix" and _get_pid_starttime(pid) != expected_starttime:
         return
     try:
         os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
@@ -995,8 +1040,8 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("spec.json 'backoff_schedule' must be a non-empty list of positive numbers.")
     backoff_schedule: List[float] = []
     for item in backoff_in:
-        if isinstance(item, bool) or not isinstance(item, (int, float)) or float(item) <= 0:
-            raise ValueError(f"spec.json 'backoff_schedule' entries must be positive numbers (got {item!r}).")
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)) or float(item) <= 0:
+            raise ValueError(f"spec.json 'backoff_schedule' entries must be positive finite numbers (got {item!r}).")
         backoff_schedule.append(float(item))
 
     max_iterations = _validate_positive_int("max_iterations", raw_spec.get("max_iterations", 1))
@@ -1009,8 +1054,8 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
 
     max_retry_minutes_in = raw_spec.get("max_retry_minutes")
     if max_retry_minutes_in is not None:
-        if isinstance(max_retry_minutes_in, bool) or not isinstance(max_retry_minutes_in, (int, float)) or float(max_retry_minutes_in) <= 0:
-            raise ValueError(f"spec.json 'max_retry_minutes' must be a positive number or null (got {max_retry_minutes_in!r}).")
+        if isinstance(max_retry_minutes_in, bool) or not isinstance(max_retry_minutes_in, (int, float)) or not math.isfinite(float(max_retry_minutes_in)) or float(max_retry_minutes_in) <= 0:
+            raise ValueError(f"spec.json 'max_retry_minutes' must be a positive finite number or null (got {max_retry_minutes_in!r}).")
         max_retry_minutes: Optional[float] = float(max_retry_minutes_in)
     else:
         max_retry_minutes = None
@@ -1092,8 +1137,8 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
             nt["depends_on"] = list(deps)
             if "max_retry_minutes" in nt and nt["max_retry_minutes"] is not None:
                 mrm = nt["max_retry_minutes"]
-                if isinstance(mrm, bool) or not isinstance(mrm, (int, float)) or float(mrm) <= 0:
-                    raise ValueError(f"Task '{tid}' field 'max_retry_minutes' must be a positive number or null (got {mrm!r}).")
+                if isinstance(mrm, bool) or not isinstance(mrm, (int, float)) or not math.isfinite(float(mrm)) or float(mrm) <= 0:
+                    raise ValueError(f"Task '{tid}' field 'max_retry_minutes' must be a positive finite number or null (got {mrm!r}).")
                 nt["max_retry_minutes"] = float(mrm)
             if "poll_interval_seconds" in nt and nt["poll_interval_seconds"] is not None:
                 nt["poll_interval_seconds"] = _validate_positive_int(f"task '{tid}' poll_interval_seconds", nt["poll_interval_seconds"])
@@ -1151,33 +1196,52 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
     return spec
 
 
+def _make_task_state(spec: Dict[str, Any], run_dir: Path, stage_name: str, t: Dict[str, Any]) -> Dict[str, Any]:
+    tid = t["task_id"]
+    return {
+        "task_id": tid,
+        "stage": stage_name,
+        "backend": t["backend"],
+        "author_family": _infer_model_family(stage_name, t, spec),
+        "executed_backend": None,
+        "executed_family": None,
+        "role": t.get("role", ""),
+        "status": "pending",
+        "pid": None,
+        "pgid": None,
+        "pid_starttime": None,
+        "boot_id": None,
+        "proc_token": None,
+        "stashed_outputs": {},
+        "started_at": None,
+        "ended_at": None,
+        "heartbeat_at": None,
+        "retries": 0,
+        "last_error": None,
+        "output_files": [],
+        "log_file": str(run_dir / "logs" / f"{tid}.log"),
+    }
+
+
+def _sync_spec_tasks_to_state(spec: Dict[str, Any], state: Dict[str, Any], run_dir: Path) -> bool:
+    """Add any newly added tasks from spec.json into state['tasks'] as pending."""
+    changed = False
+    tasks_map = state.setdefault("tasks", {})
+    for stage_name in STAGES_ORDER:
+        for t in spec.get("stages", {}).get(stage_name, []):
+            tid = t["task_id"]
+            if tid not in tasks_map:
+                tasks_map[tid] = _make_task_state(spec, run_dir, stage_name, t)
+                changed = True
+    return changed
+
+
 def make_initial_state(spec: Dict[str, Any], job_id: str, run_dir: Path, tmux_session: str) -> Dict[str, Any]:
     now = utc_now_iso()
     tasks_state: Dict[str, Any] = {}
     for stage_name in STAGES_ORDER:
         for t in spec["stages"][stage_name]:
-            tid = t["task_id"]
-            tasks_state[tid] = {
-                "task_id": tid,
-                "stage": stage_name,
-                "backend": t["backend"],
-                "author_family": _infer_model_family(stage_name, t, spec),
-                "role": t.get("role", ""),
-                "status": "pending",
-                "pid": None,
-                "pgid": None,
-                "pid_starttime": None,
-                "boot_id": None,
-                "proc_token": None,
-                "stashed_outputs": {},
-                "started_at": None,
-                "ended_at": None,
-                "heartbeat_at": None,
-                "retries": 0,
-                "last_error": None,
-                "output_files": [],
-                "log_file": str(run_dir / "logs" / f"{tid}.log"),
-            }
+            tasks_state[t["task_id"]] = _make_task_state(spec, run_dir, stage_name, t)
     return {
         "job_id": job_id,
         "campaign_name": spec["campaign_name"],
@@ -1264,6 +1328,8 @@ class CampaignRunner:
         self.stop_event = threading.Event()
         self.active_procs: Dict[str, subprocess.Popen] = {}
         self.resume = resume
+        if _sync_spec_tasks_to_state(self.spec, self.state, self.run_dir):
+            self.save_state()
 
     def log(self, msg: str) -> None:
         line = f"[{utc_now_iso()}] {msg}\n"
@@ -1335,6 +1401,12 @@ class CampaignRunner:
 
     def _task_outputs_valid(self, task: Dict[str, Any]) -> bool:
         tstate = self.state["tasks"][task["task_id"]]
+        exec_backend = tstate.get("executed_backend")
+        if exec_backend and exec_backend != task["backend"]:
+            return False
+        exec_family = tstate.get("executed_family")
+        if exec_family and exec_family != _infer_model_family(task["stage"], task, self.spec):
+            return False
         paths = [Path(p) for p in tstate.get("output_files", [])]
         if not paths:
             paths = self.expected_output_paths(task)
@@ -1661,7 +1733,7 @@ class CampaignRunner:
         max_retry_min = task.get("max_retry_minutes")
         if max_retry_min is None:
             max_retry_min = self.spec.get("max_retry_minutes")
-        retry_window_start: Optional[float] = None
+        waited_sec = 0.0
         non_transient_count = 0
         strict_outputs = bool(task.get("strict_outputs", True))
         protected, external_fps = self._classify_protected_outputs(task, outputs)
@@ -1701,6 +1773,8 @@ class CampaignRunner:
                     self.update_task(
                         task_id,
                         status="done",
+                        executed_backend=backend,
+                        executed_family=_infer_model_family(stage, task, self.spec),
                         pid=None,
                         pgid=None,
                         pid_starttime=None,
@@ -1733,9 +1807,7 @@ class CampaignRunner:
                             raise RuntimeError(f"{backend} failed after {non_transient_count} non-transient attempts (exit {rc}): {tail.strip()[-400:]}")
                     sleep_s = self._compute_backoff(retry_attempt)
                     if err_kind == "transient" and max_retry_min is not None:
-                        if retry_window_start is None:
-                            retry_window_start = time.monotonic()
-                        if (time.monotonic() - retry_window_start) + sleep_s >= float(max_retry_min) * 60.0:
+                        if waited_sec + sleep_s >= float(max_retry_min) * 60.0:
                             raise _QuotaPausedError(
                                 f"{backend} task '{task_id}' paused after reaching max_retry_minutes={max_retry_min} "
                                 f"(last exit {rc}). Run `lab-orchestrator resume {self.state['job_id']}` to continue."
@@ -1749,6 +1821,8 @@ class CampaignRunner:
                     if not self._sleep_interruptible(sleep_s, task_id):
                         self._restore_stashed_outputs(task_id, stashed, stage)
                         return
+                    if err_kind == "transient":
+                        waited_sec += sleep_s
                 else:
                     raise RuntimeError(f"{backend} exited with code {rc}: {tail.strip()[-400:]}")
         except Exception:
@@ -1777,7 +1851,7 @@ class CampaignRunner:
         max_retry_min = task.get("max_retry_minutes")
         if max_retry_min is None:
             max_retry_min = self.spec.get("max_retry_minutes")
-        retry_window_start: Optional[float] = None
+        waited_sec = 0.0
         retry_attempt = self.state["tasks"][task_id].get("retries", 0)
         strict_outputs = bool(task.get("strict_outputs", True))
         has_declared_outputs = bool(task.get("output_file") or task.get("output_files"))
@@ -1815,6 +1889,8 @@ class CampaignRunner:
                     self.update_task(
                         task_id,
                         status="done",
+                        executed_backend="shell",
+                        executed_family=_infer_model_family(task["stage"], task, self.spec),
                         pid=None,
                         pgid=None,
                         pid_starttime=None,
@@ -1838,9 +1914,7 @@ class CampaignRunner:
                 if should_retry and (max_retries is None or retry_attempt < int(max_retries)):
                     sleep_s = self._compute_backoff(retry_attempt)
                     if err_kind == "transient" and max_retry_min is not None:
-                        if retry_window_start is None:
-                            retry_window_start = time.monotonic()
-                        if (time.monotonic() - retry_window_start) + sleep_s >= float(max_retry_min) * 60.0:
+                        if waited_sec + sleep_s >= float(max_retry_min) * 60.0:
                             raise _QuotaPausedError(
                                 f"Shell task '{task_id}' paused after reaching max_retry_minutes={max_retry_min} "
                                 f"(last exit {rc}). Run `lab-orchestrator resume {self.state['job_id']}` to continue."
@@ -1854,6 +1928,8 @@ class CampaignRunner:
                     if not self._sleep_interruptible(sleep_s, task_id):
                         self._restore_stashed_outputs(task_id, stashed, task["stage"])
                         return
+                    if err_kind == "transient":
+                        waited_sec += sleep_s
                 else:
                     raise RuntimeError(f"Shell task '{task_id}' failed (exit {rc}): {tail.strip()[-400:]}")
         except Exception:
@@ -1994,6 +2070,8 @@ class CampaignRunner:
                         self.update_task(
                             task_id,
                             status="done",
+                            executed_backend="external_handoff",
+                            executed_family=_infer_model_family(task["stage"], task, self.spec),
                             ended_at=utc_now_iso(),
                             last_error=None,
                             output_files=all_outs,
@@ -2192,18 +2270,25 @@ class CampaignRunner:
         return list(dict.fromkeys(paths))
 
     def _archive_qc_artifacts(self, qc_task: Dict[str, Any], previous_outputs: List[str]) -> None:
-        """Move a QC task's old DONE marker and audit files inside 03_qc/ to 03_qc/.stale/ so they cannot be reused."""
+        """Move a QC task's old DONE marker and audit files (inside or outside 03_qc/) to 03_qc/.stale/."""
         qc_dir = self.run_dir / "03_qc"
-        qc_root = qc_dir.resolve()
+        proj_vars = {"project_dir": self.spec["project_dir"]}
+        raw_protected: set[Path] = set()
+        for rp in self.spec.get("raw_data_paths", []):
+            p_raw = Path(safe_substitute(str(rp), proj_vars)).expanduser()
+            if not p_raw.is_absolute():
+                p_raw = Path(self.spec["project_dir"]) / p_raw
+            raw_protected.add(p_raw.resolve())
         _archive_file(qc_dir / f"{qc_task['task_id']}_DONE.json", qc_dir)
         candidates = self._declared_artifact_paths(qc_task) + [Path(x) for x in previous_outputs]
         for p in dict.fromkeys(candidates):
             if p.name == "qc_summary.json" or p.name.startswith("qc_feedback_round_"):
                 continue
             try:
-                p.resolve().relative_to(qc_root)
-            except ValueError:
-                continue
+                if p.resolve() in raw_protected:
+                    continue
+            except OSError:
+                pass
             _archive_file(p, qc_dir)
 
     def _aggregate_qc_summary(self) -> None:
@@ -2225,9 +2310,11 @@ class CampaignRunner:
 
         for t in qc_tasks:
             tid = t["task_id"]
-            qc_default_family = _infer_model_family("03_qc", t, self.spec)
+            tstate = self.state["tasks"].get(tid, {})
+            qc_recorded_backend = tstate.get("executed_backend") or t["backend"]
+            qc_recorded_family = tstate.get("executed_family") or _infer_model_family("03_qc", t, self.spec)
             claims_seen = 0
-            outs = self.state["tasks"][tid].get("output_files", [])
+            outs = tstate.get("output_files", [])
             for p_str in outs:
                 p = Path(p_str)
                 if p.name.endswith("_DONE.json"):
@@ -2240,10 +2327,11 @@ class CampaignRunner:
                         file_covered: set[str] = set()
                         _collect_audited_ids(data.get("audited_task"), file_covered)
                         _collect_audited_ids(data.get("audited_tasks"), file_covered)
-                        if qc_default_family == "external":
-                            file_auditor_family = _normalize_family(data.get("auditor_family"), "external")
+                        if qc_recorded_backend == "external_handoff" and qc_recorded_family not in ("gemini", "claude"):
+                            declared = _normalize_family(data.get("auditor_family"), "")
+                            file_auditor_family = declared if declared else qc_recorded_family
                         else:
-                            file_auditor_family = qc_default_family
+                            file_auditor_family = qc_recorded_family
                         claims = data.get("claims")
                         overall = str(data.get("overall_status", "unknown")).lower().strip()
                         task_counts = {"supported": 0, "needs_rewording": 0, "unsupported": 0}
@@ -2311,15 +2399,17 @@ class CampaignRunner:
         if sci_tasks and self.spec.get("enforce_cross_model_qc", True):
             for st_task in sci_tasks:
                 sid = st_task["task_id"]
-                author_fam = _infer_model_family("02_scientists", st_task, self.spec)
+                st_state = self.state["tasks"].get(sid, {})
+                author_fam = st_state.get("executed_family") or _infer_model_family("02_scientists", st_task, self.spec)
                 if author_fam in ("gemini", "claude"):
                     aud_fams = auditor_families_by_sci.get(sid, set())
-                    if aud_fams and aud_fams == {author_fam}:
+                    non_shell_auds = {f for f in aud_fams if f != "shell"}
+                    if non_shell_auds and non_shell_auds == {author_fam}:
                         blocking.append({
                             "task_id": "03_qc",
                             "reason": (
                                 f"same_model_family_audit: Stage 2 task '{sid}' ({author_fam}) "
-                                f"was audited only by {author_fam}"
+                                f"was audited only by {author_fam} (shell checks alone do not satisfy cross-model QC when a same-family LLM auditor is present)"
                             ),
                             "claim": "",
                         })
@@ -2349,18 +2439,35 @@ class CampaignRunner:
     def _archive_iteration_round(self, round_num: int, blocking: List[Dict[str, str]]) -> Path:
         """Archive Round `round_num` Stage 2/3 artifacts to rounds/round_0k/ and write QC feedback JSON."""
         round_dir = self.run_dir / "rounds" / f"round_{round_num:02d}"
+        run_root = self.run_dir.resolve()
         for st_name in ("02_scientists", "03_qc"):
             src_dir = self.run_dir / st_name
             dst_dir = round_dir / st_name
-            if not src_dir.exists():
-                continue
-            for item in src_dir.rglob("*"):
-                if not item.is_file() or ".stale" in item.parts:
-                    continue
-                rel = item.relative_to(src_dir)
-                target = dst_dir / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(item), str(target))
+            if src_dir.exists():
+                for item in src_dir.rglob("*"):
+                    if not item.is_file() or ".stale" in item.parts:
+                        continue
+                    rel = item.relative_to(src_dir)
+                    target = dst_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(item), str(target))
+            # Also copy declared/recorded outputs located outside run_dir (e.g. project folder)
+            for t in self.spec["stages"].get(st_name, []):
+                tid = t["task_id"]
+                t_outs = self._declared_artifact_paths(t) + [
+                    Path(x) for x in self.state["tasks"].get(tid, {}).get("output_files", [])
+                ]
+                for p in dict.fromkeys(t_outs):
+                    if not p.exists() or not p.is_file():
+                        continue
+                    try:
+                        p.resolve().relative_to(run_root)
+                        continue
+                    except ValueError:
+                        pass
+                    ext_target = round_dir / "external_outputs" / st_name / tid / p.name
+                    ext_target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(p), str(ext_target))
 
         feedback_path = self.run_dir / "03_qc" / f"qc_feedback_round_{round_num:02d}.json"
         feedback_payload = {
@@ -2391,7 +2498,7 @@ class CampaignRunner:
         for b in blocking:
             blob = f"{b.get('reason', '')} {b.get('claim', '')}"
             for sid in all_sci_ids:
-                if sid in blob:
+                if re.search(rf"(?<![A-Za-z0-9._-]){re.escape(sid)}(?![A-Za-z0-9._-])", blob):
                     flagged.add(sid)
         for a in audits:
             if a.get("task_id") in failing_qc_tids or a.get("overall_status") != "pass":
@@ -2554,9 +2661,47 @@ class CampaignRunner:
 
         return True, ran_any, None
 
+    def _apply_pending_round_cleanup(self) -> None:
+        """Complete any interrupted round-transition archiving so stale DONE/audit files cannot be reused."""
+        pending = self.state.get("pending_round_cleanup")
+        if not isinstance(pending, dict):
+            return
+        flagged_sci = set(pending.get("stage2_tasks") or [])
+        s2_prev = pending.get("stage2_prev_outputs") or {}
+        qc_prev = pending.get("qc_prev_outputs") or {}
+        sci_dir = self.run_dir / "02_scientists"
+        run_root = self.run_dir.resolve()
+        for t in self.spec["stages"].get("02_scientists", []):
+            tid = t["task_id"]
+            if tid in flagged_sci:
+                _archive_file(sci_dir / f"{tid}_DONE.json", sci_dir)
+                if t["backend"] == "external_handoff":
+                    ext_outs = [
+                        p for p in dict.fromkeys(
+                            self._declared_artifact_paths(t) + [Path(x) for x in (s2_prev.get(tid) or [])]
+                        )
+                        if not p.name.endswith("_DONE.json")
+                    ]
+                    protected_ext = self._protected_outputs(t, ext_outs)
+                    for p in ext_outs:
+                        if p.resolve() in protected_ext:
+                            continue
+                        try:
+                            p.resolve().relative_to(run_root)
+                            _archive_file(p, sci_dir)
+                        except ValueError:
+                            pass
+        for qt in self.spec["stages"].get("03_qc", []):
+            self._archive_qc_artifacts(qt, qc_prev.get(qt["task_id"]) or [])
+        with self.lock:
+            self.state.pop("pending_round_cleanup", None)
+        self.save_state()
+
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, self._handle_signal)
         self._quota_paused = False
 
         with self.lock:
@@ -2568,6 +2713,7 @@ class CampaignRunner:
             self.state.setdefault("iteration_history", [])
             self.state.setdefault("latest_qc_feedback", None)
         self.save_state()
+        self._apply_pending_round_cleanup()
         self.log(f"=== Campaign '{self.spec['campaign_name']}' ({self.state['job_id']}) {'RESUMED' if self.resume else 'STARTED'} (PID={os.getpid()}) ===")
 
         try:
@@ -2626,7 +2772,6 @@ class CampaignRunner:
                         f"QC round {current_iter}/{max_iterations} blocked ({len(blocking)} issue(s)); "
                         f"starting revision round {current_iter + 1} for Stage 2 task(s): {sorted(flagged_sci)}"
                     )
-                    sci_dir = self.run_dir / "02_scientists"
                     prev_outputs = {
                         tid: list(ts.get("output_files") or []) for tid, ts in self.state["tasks"].items()
                     }
@@ -2643,6 +2788,11 @@ class CampaignRunner:
                         self.state["iteration"] = current_iter + 1
                         self.state["latest_qc_feedback"] = str(feedback_path)
                         self.state.pop("qc_override", None)
+                        self.state["pending_round_cleanup"] = {
+                            "stage2_tasks": sorted(flagged_sci),
+                            "stage2_prev_outputs": {sid: prev_outputs.get(sid, []) for sid in flagged_sci},
+                            "qc_prev_outputs": {qt["task_id"]: prev_outputs.get(qt["task_id"], []) for qt in qc_tasks},
+                        }
                         for sid in flagged_sci:
                             ts = self.state["tasks"][sid]
                             ts["status"] = "pending"
@@ -2656,30 +2806,7 @@ class CampaignRunner:
                             ts["last_error"] = None
                             ts["output_files"] = []
                     self.save_state()
-
-                    run_root = self.run_dir.resolve()
-                    for t in self.spec["stages"].get("02_scientists", []):
-                        if t["task_id"] in flagged_sci:
-                            _archive_file(sci_dir / f"{t['task_id']}_DONE.json", sci_dir)
-                            if t["backend"] == "external_handoff":
-                                ext_outs = [
-                                    p for p in dict.fromkeys(
-                                        self._declared_artifact_paths(t)
-                                        + [Path(x) for x in prev_outputs.get(t["task_id"], [])]
-                                    )
-                                    if not p.name.endswith("_DONE.json")
-                                ]
-                                protected_ext = self._protected_outputs(t, ext_outs)
-                                for p in ext_outs:
-                                    if p.resolve() in protected_ext:
-                                        continue
-                                    try:
-                                        p.resolve().relative_to(run_root)
-                                        _archive_file(p, sci_dir)
-                                    except ValueError:
-                                        pass
-                    for qt in qc_tasks:
-                        self._archive_qc_artifacts(qt, prev_outputs.get(qt["task_id"], []))
+                    self._apply_pending_round_cleanup()
                     upstream_changed = False
                     continue
                 break
@@ -2787,17 +2914,62 @@ def spawn_tmux_runner(run_dir: Path, job_id: str, resume: bool = False) -> str:
     return session_name
 
 
-def _check_pip_package(pkg_spec: str) -> bool:
-    name = re.split(r"[<>=!~;\[\s]", pkg_spec.strip(), maxsplit=1)[0].strip()
-    if not name:
+def _parse_version_tuple(ver: str) -> Tuple[int, ...]:
+    nums = re.findall(r"\d+", ver)
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def _version_satisfies(installed_ver: str, constraint_str: str) -> bool:
+    if not constraint_str.strip():
         return True
+    iv = _parse_version_tuple(installed_ver)
+    for clause in constraint_str.split(","):
+        clause = clause.strip()
+        if not clause:
+            continue
+        m = re.match(r"^(==|!=|>=|<=|>|<|~=)\s*([0-9][0-9A-Za-z._-]*)$", clause)
+        if not m:
+            continue
+        op, req_s = m.group(1), m.group(2)
+        rv = _parse_version_tuple(req_s)
+        n = max(len(iv), len(rv))
+        a = iv + (0,) * (n - len(iv))
+        b = rv + (0,) * (n - len(rv))
+        if op == "==" and a != b:
+            return False
+        if op == "!=" and a == b:
+            return False
+        if op == ">=" and a < b:
+            return False
+        if op == "<=" and a > b:
+            return False
+        if op == ">" and a <= b:
+            return False
+        if op == "<" and a >= b:
+            return False
+        if op == "~=" and (a < b or (len(rv) >= 2 and iv[: len(rv) - 1] != rv[: len(rv) - 1])):
+            return False
+    return True
+
+
+def _check_pip_package(pkg_spec: str) -> bool:
+    raw = pkg_spec.strip()
+    m_name = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?(.*)$", raw)
+    if not m_name:
+        return True
+    name = m_name.group(1).strip()
+    constraints = m_name.group(2).strip()
     try:
-        importlib.metadata.distribution(name)
+        dist = importlib.metadata.distribution(name)
+        if constraints:
+            return _version_satisfies(dist.version, constraints)
         return True
     except importlib.metadata.PackageNotFoundError:
         pass
     except Exception:
         pass
+    if constraints:
+        return False
     mod_name = name.replace("-", "_")
     try:
         return importlib.util.find_spec(mod_name) is not None
@@ -2984,13 +3156,16 @@ def run_preflight(
     # 8. Spec-specific checks
     if spec is not None:
         proj_vars = {"project_dir": spec["project_dir"]}
-        # 8a. raw_data_paths
+        # 8a. raw_data_paths (relative paths resolved against project_dir)
         missing_raw: List[str] = []
+        proj_root = Path(spec["project_dir"])
         for rp in spec.get("raw_data_paths", []):
             rp_sub = safe_substitute(str(rp), proj_vars)
             if "{" in rp_sub:
                 continue
-            if not Path(rp_sub).expanduser().exists():
+            p_raw = Path(rp_sub).expanduser()
+            exists = p_raw.exists() if p_raw.is_absolute() else ((proj_root / p_raw).exists() or p_raw.exists())
+            if not exists:
                 missing_raw.append(rp_sub)
         if missing_raw:
             _add("raw_data_paths", "fail", f"missing path(s): {missing_raw}", blocking=True)
@@ -3016,10 +3191,11 @@ def run_preflight(
             qc_tasks = spec["stages"].get("03_qc", [])
             if sci_tasks and qc_tasks:
                 qc_fams = {_infer_model_family("03_qc", qt, spec) for qt in qc_tasks}
+                non_shell_qc_fams = {f for f in qc_fams if f != "shell"}
                 same_fam_conflicts: List[str] = []
                 for st_task in sci_tasks:
                     af = _infer_model_family("02_scientists", st_task, spec)
-                    if af in ("gemini", "claude") and qc_fams == {af}:
+                    if af in ("gemini", "claude") and non_shell_qc_fams == {af}:
                         same_fam_conflicts.append(f"{st_task['task_id']} ({af})")
                 if same_fam_conflicts:
                     _add(
@@ -3048,18 +3224,34 @@ def run_preflight(
                 )
                 manual_actions.append("Install `bash` (or use WSL2 on Windows) or rewrite shell tasks as list-form `command`.")
 
-        tools_to_check: List[str] = list(spec.get("required_tools", []))
+        tools_to_check: List[Tuple[str, Path]] = [(tl, proj_root) for tl in spec.get("required_tools", [])]
+        seen_tools: set[Tuple[str, str]] = {(tl, str(proj_root)) for tl in spec.get("required_tools", [])}
         for _, t in all_tasks:
             if t["backend"] == "shell" and isinstance(t.get("command"), list) and t["command"]:
                 cmd0 = safe_substitute(str(t["command"][0]), proj_vars)
-                if "{" not in cmd0 and cmd0 not in tools_to_check:
-                    tools_to_check.append(cmd0)
+                if "{" not in cmd0:
+                    t_cwd_str = safe_substitute(str(t.get("cwd") or spec["project_dir"]), proj_vars)
+                    t_cwd = Path(t_cwd_str).expanduser() if "{" not in t_cwd_str else proj_root
+                    key = (cmd0, str(t_cwd))
+                    if key not in seen_tools:
+                        seen_tools.add(key)
+                        tools_to_check.append((cmd0, t_cwd))
 
-        for tool in tools_to_check:
+        for tool, base_dir in tools_to_check:
             p_tool = Path(tool).expanduser()
-            found = (p_tool.exists() and p_tool.is_file()) or (shutil.which(tool) is not None)
+            resolved_path: Optional[Path] = None
+            if p_tool.is_absolute():
+                if p_tool.exists() and p_tool.is_file():
+                    resolved_path = p_tool
+            elif os.sep in tool or "/" in tool:
+                for cand in (base_dir / p_tool, p_tool):
+                    if cand.exists() and cand.is_file():
+                        resolved_path = cand
+                        break
+            which_hit = shutil.which(tool)
+            found = (resolved_path is not None) or (which_hit is not None)
             if found:
-                _add(f"tool:{tool}", "ok", shutil.which(tool) or str(p_tool))
+                _add(f"tool:{tool}", "ok", which_hit or str(resolved_path))
             else:
                 _add(f"tool:{tool}", "fail", f"required executable '{tool}' not found on PATH", blocking=True)
                 if os.sep not in tool and "/" not in tool:
@@ -3109,12 +3301,12 @@ def run_preflight(
             if conda_exe:
                 plan_cmds.append((
                     "conda",
-                    [conda_exe, "install", "-y", *[m["name"] for m in conda_items]],
+                    [conda_exe, "install", "-y", "-c", "conda-forge", "-c", "bioconda", *[m["name"] for m in conda_items]],
                     conda_items,
                 ))
             else:
                 manual_actions.append(
-                    f"Install conda/mamba and run: conda install -y {' '.join(m['name'] for m in conda_items)}"
+                    f"Install conda/mamba and run: conda install -y -c conda-forge -c bioconda {' '.join(m['name'] for m in conda_items)}"
                 )
         for m in tool_items:
             auto_cmd, manual_hint = _build_tool_install_cmd(m["name"])
@@ -3382,7 +3574,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_resume(args: argparse.Namespace) -> int:
     run_dir = locate_run_dir(args.job_id, args.project_dir)
+    spec = read_json(run_dir / "spec.json")
     state = read_json(run_dir / "state.json")
+    _sync_spec_tasks_to_state(spec, state, run_dir)
     session_name = state["tmux_session"]
     use_foreground = bool(getattr(args, "foreground", False)) or (session_name == "foreground")
     if getattr(args, "accept_qc", None) is not None:
@@ -3404,7 +3598,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
         cur_boot = _get_boot_id()
         if orch_pid and is_pid_alive(orch_pid):
             boot_ok = (not cur_boot) or (not orch_boot) or (orch_boot == cur_boot)
-            start_ok = (not Path("/proc").is_dir()) or (bool(orch_start) and _get_pid_starttime(orch_pid) == orch_start)
+            if os.name == "posix":
+                cur_start = _get_pid_starttime(orch_pid)
+                start_ok = bool(orch_start) and bool(cur_start) and (cur_start == orch_start)
+            else:
+                start_ok = True
             if boot_ok and start_ok and not args.force:
                 print(
                     f"Campaign '{args.job_id}' is already running in foreground (PID={orch_pid}). "
@@ -3471,6 +3669,14 @@ def cmd_resume(args: argparse.Namespace) -> int:
             t["last_error"] = None
     if use_foreground:
         state["tmux_session"] = "foreground"
+        if session_name != "foreground":
+            register_job(
+                args.job_id,
+                Path(state["project_dir"]),
+                run_dir,
+                "foreground",
+                state.get("campaign_name", args.job_id),
+            )
     state["status"] = "pending"
     state["orchestrator_pid"] = None
     state["orchestrator_pid_starttime"] = None
@@ -3583,7 +3789,11 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         orch_signalled = False
         if orch_pid and is_pid_alive(orch_pid):
             boot_ok = (not cur_boot) or (not orch_boot) or (orch_boot == cur_boot)
-            start_ok = (not Path("/proc").is_dir()) or (bool(orch_start) and _get_pid_starttime(orch_pid) == orch_start)
+            if os.name == "posix":
+                cur_start = _get_pid_starttime(orch_pid)
+                start_ok = bool(orch_start) and bool(cur_start) and (cur_start == orch_start)
+            else:
+                start_ok = True
             if boot_ok and start_ok:
                 try:
                     os.kill(orch_pid, signal.SIGTERM)
@@ -3668,14 +3878,16 @@ def cmd_list(_args: argparse.Namespace) -> int:
             status = st.get("status", "?")
             stage = st.get("current_stage") or "-"
             orch_pid = st.get("orchestrator_pid")
+            session_mode = st.get("tmux_session", meta["tmux_session"])
         else:
             status = "missing"
             stage = "-"
             orch_pid = None
-        if meta["tmux_session"] == "foreground":
+            session_mode = meta["tmux_session"]
+        if session_mode == "foreground":
             alive = "FG-RUN" if is_pid_alive(orch_pid) else "fg"
         else:
-            alive = "ALIVE" if tmux_session_exists(meta["tmux_session"]) else "stopped"
+            alive = "ALIVE" if tmux_session_exists(session_mode) else "stopped"
         print(f"{job_id:<38} {status:<12} {alive:<8} {stage:<14} {meta['project_dir']}")
     return 0
 

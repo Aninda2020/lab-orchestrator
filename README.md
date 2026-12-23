@@ -265,10 +265,10 @@ Prompts, commands, and paths can use placeholders such as `{project_dir}`, `{run
 | :--- | :--- | :--- |
 | `max_iterations` | `1` | Rounds of Stage 2 revision and re-audit before stopping at `qc_blocked` (1 to 10) |
 | `enforce_cross_model_qc` | `true` | Stop if a Gemini or Claude result is audited only by its own family |
-| `max_retry_minutes` | none | Pause as `quota_paused` after this many minutes of continuous rate-limit retries. Can also be set per task |
-| `required_tools` | `[]` | Programs that must be on `PATH`, or full paths to them, before the campaign starts |
-| `pip_packages`, `conda_packages` | `[]` | Packages that `doctor --install-missing` can install. Write each without spaces, such as `numpy>=1.26` |
-| `raw_data_paths` | `[]` | Input files and folders that must exist |
+| `max_retry_minutes` | none | Pause as `quota_paused` after this many minutes of cumulative rate-limit wait time (excluding task runtime). Can also be set per task |
+| `required_tools` | `[]` | Programs that must be on `PATH`, or paths (absolute or relative to `project_dir`) to them, before the campaign starts |
+| `pip_packages`, `conda_packages` | `[]` | Packages that `doctor --install-missing` can check and install (including version constraints on `pip_packages`, such as `numpy>=1.26`, without spaces) |
+| `raw_data_paths` | `[]` | Input files and folders (absolute or relative to `project_dir`) that must exist |
 
 The task settings `target_app` and `model_family` decide who counts as the author or auditor. See [Keep the auditor independent](#keep-the-auditor-independent-enforced-by-default).
 
@@ -338,7 +338,7 @@ The reason and the accepted problems are recorded in `state.json` and shown by `
 
 By default (`"enforce_cross_model_qc": true`), `lab-orchestrator` records each task's `author_family` (`gemini`, `claude`, `shell`, or `external`) and **blocks at `qc_blocked` (`same_model_family_audit`)** if a Stage 2 LLM task (`gemini` or `claude`) is audited only by the same model family in Stage 3. Have Claude audit Gemini's work and Gemini audit Claude's, as in the [default model routing](#default-model-routing-policy) and the example from `init-example`. Set `"enforce_cross_model_qc": false` in `spec.json` only if you intentionally want single-family review.
 
-**How each task's family is decided.** `agy` tasks count as `gemini` (or `claude` for an opted-in `claude-*` model), and `claude_cli` tasks count as `claude`. These two cannot be relabelled. A `shell` task counts as `shell` unless it sets `model_family`. An `external_handoff` task uses `model_family` if set, then its `target_app` (a name containing "Claude" counts as `claude`, and one containing "Gemini" or "Antigravity" counts as `gemini`), and otherwise counts as `external`. Only an `external` auditor may name its own family, with `"auditor_family"` in its audit file. Set `"target_app": "Claude Science"` on Claude Science handoffs so the check knows who did the work.
+**How each task's family is decided.** `agy` tasks count as `gemini` (or `claude` for an opted-in `claude-*` model), and `claude_cli` tasks count as `claude`. These two cannot be relabelled. A `shell` task counts as `shell` unless it sets `model_family`. An `external_handoff` task uses `model_family` if set, then its `target_app` (recognizing Claude/Anthropic/Opus/Sonnet/Haiku as `claude` and Gemini/Antigravity as `gemini`, while any other app name counts as `external`). An `external_handoff` auditor whose family is not already fixed as `claude` or `gemini` may declare its family with `"auditor_family"` in its audit file. Set `"target_app": "Claude Science"` on Claude Science handoffs so the check knows who did the work. Adding a `shell` check beside a same-family LLM auditor does not clear `same_model_family_audit`, whereas deterministic `shell`-only audits remain allowed. Each task's executed family is saved when it runs, so editing `spec.json` cannot relabel an existing audit without re-running it.
 
 ### Bounded QC revision loop (`max_iterations`)
 

@@ -21,10 +21,12 @@ Notable changes to this project are listed here. The format follows [Keep a Chan
 
 ### Fixed
 
-- `cancel` and `resume --force` stop only the runner process, not its whole process group, so a script, SLURM job, or CI step that started `lab-orchestrator run` keeps running.
-- Between revision rounds, and when an earlier stage runs again, old audit files are archived, including those named in `expected_outputs` or reported in a DONE marker, so they cannot pass as new audits.
-- A task waiting on a quota-paused task in the same stage stays pending instead of failing, so the campaign reports `quota_paused` (exit code `4`).
-- Family labels such as `Claude-Opus-5` or `Gemini in Antigravity` are recognised as `claude` and `gemini`.
+- `cancel` and `resume --force` stop only the runner process, not its whole process group, so a script, SLURM job, or CI step that started `lab-orchestrator run` keeps running, and foreground `run` handles `SIGHUP` cleanly when a terminal closes.
+- PID identity verification falls back to `ps -o lstart=` (and `sysctl -n kern.boottime` on macOS) when `/proc` is absent, preventing reused PIDs from being signalled on macOS.
+- Between revision rounds, and when an earlier stage runs again, old audit files (inside or outside `03_qc/`, including those named in `expected_outputs` or reported in a DONE marker) are archived crash-safely, and project-folder outputs are copied into `rounds/round_0k/external_outputs/`.
+- A task waiting on a quota-paused task in the same stage stays pending instead of failing, so the campaign reports `quota_paused` (exit code `4`), and `max_retry_minutes` counts cumulative retry wait time only (rejecting `NaN`/infinite values).
+- Family labels such as `Claude-Opus-5`, `Opus 5`, `Sonnet`, or `Gemini in Antigravity` are recognised as `claude` and `gemini`, unrecognized `target_app` names count as `external`, executed auditor families are persisted so `spec.json` edits cannot relabel old audits, adding a new auditor to `spec.json` and resuming works cleanly, and adding a `shell` check beside a same-family LLM auditor no longer bypasses cross-model QC.
+- Preflight resolves relative `raw_data_paths` and list-form `./script` paths against `project_dir`, checks `pip_packages` version constraints, passes `-c conda-forge -c bioconda` for `conda_packages`, and `list` reflects `resume --foreground` mode changes.
 - An `agy`, `claude_cli`, or `shell` auditor cannot change its family with `"auditor_family"` in its audit file.
 - `same_model_family_audit` stops the campaign at once instead of using up revision rounds.
 - Stage 2 `external_handoff` tasks in a revision round get the QC feedback in their request, and their old outputs are archived.
