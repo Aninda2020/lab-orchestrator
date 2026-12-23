@@ -42,11 +42,11 @@
   <img src="docs/assets/workflow.png" alt="Four stages. Plan defines tasks, inputs, and checks. Analysis runs on Gemini, Claude Code, a native program, or Claude Science. Audit verifies claims against the source data. Report synthesizes supported claims. Unsupported claims enter optional revision, up to 10 rounds, and unresolved issues require researcher review." width="100%">
 </p>
 
-> **Scope.** `lab-orchestrator` coordinates external tools. AI models, accounts, and scientific software are not included and must be installed separately. See [Requirements](#requirements).
+> **Scope.** `lab-orchestrator` coordinates external tools. `lab-orchestrator setup` installs the command-line tools that it requires. Accounts and AI models are not included. See [Requirements](#requirements).
 
 ## Requirements
 
-All components must be installed on the computer that executes the campaign: a workstation, a server, or a personal computer. Automatic sleep should be disabled for long campaigns, because a suspended computer suspends the campaign.
+`lab-orchestrator setup` installs missing components automatically. They must be present on the computer that executes the campaign: a workstation, a server, or a personal computer. Automatic sleep should be disabled for long campaigns, because a suspended computer suspends the campaign.
 
 ### Core requirements
 
@@ -78,7 +78,7 @@ Only the tools referenced by a campaign are required. The complete cross-audited
 
 | Tool | Backend | Account | System requirements | Setup |
 | :--- | :--- | :--- | :--- | :--- |
-| Antigravity CLI (`agy`) | `agy` | Google account with access to the [default Gemini models](#default-model-routing-policy). Google Workspace accounts require administrator enablement | See the vendor documentation | [Installation and sign-in](https://antigravity.google/docs/cli/install). Remote sessions: `agy login --no-browser` |
+| Antigravity CLI (`agy`). The Antigravity desktop application does not include it | `agy` | Google account with access to the [default Gemini models](#default-model-routing-policy). Google Workspace accounts require administrator enablement | See the vendor documentation | [Installation and sign-in](https://antigravity.google/docs/cli/install). Remote sessions: `agy login --no-browser` |
 | Claude Science (beta) | `external_handoff` | Claude Pro, Max, Ultra, Team, or Enterprise. Team and Enterprise plans require activation by an Owner | Access to the project directory through [a connected computer](https://claude.com/docs/claude-science-in-claude/your-own-compute) | [Overview](https://claude.com/docs/claude-science-in-claude/overview) |
 | Claude Code CLI (`claude`) | `claude_cli` | Claude Pro, Max, Ultra, Team, or Enterprise, or a Claude Console account | macOS 13, Windows 10 1809, Ubuntu 20.04, Debian 10, or Alpine 3.19, or newer. 4 GB of RAM | [Installation and sign-in](https://code.claude.com/docs/en/setup) |
 
@@ -112,8 +112,25 @@ lab-orchestrator doctor --spec campaign.json --install-missing
 
 ```bash
 pip install git+https://github.com/Aninda2020/lab-orchestrator.git
-lab-orchestrator --version
+lab-orchestrator setup
+agy login
 ```
+
+| Command | Function |
+| :--- | :--- |
+| `pip install` | Installs `lab-orchestrator`. No other Python packages are required |
+| `lab-orchestrator setup` | Installs all missing requirements after one confirmation: the Antigravity CLI (`agy`), `tmux` on Linux and macOS, and the skill for Claude Code. With `--spec campaign.json`, it also installs the tools and packages declared by that campaign |
+| `agy login` | Signs in to the Google account. This step requires the account holder |
+
+| Option of `setup` | Effect |
+| :--- | :--- |
+| `--yes` | Installs without a confirmation prompt, for unattended use |
+| `--with-claude` | Also installs the Claude Code CLI |
+| `--no-agy`, `--no-skill` | Omits the respective component |
+
+`agy` and `claude` are installed by the official installers of their vendors, in the folder of the current user and without administrator rights. Installation of `tmux` uses Homebrew, or `apt-get` with passwordless `sudo`. Otherwise, the required command is displayed.
+
+If `agy` is not recognized immediately after installation, open a new terminal or use the full command displayed by `setup`.
 
 If `pip` reports `externally-managed-environment`, use `pipx install` with the same address, or install within a virtual environment.
 
@@ -206,11 +223,7 @@ After installation, campaigns can be operated entirely in conversation. Claude w
 | Claude Code CLI | The same computer | `claude`, started in the project directory |
 | Claude on the web or mobile | A remote Linux computer or Apple silicon Mac | [SSH or remote control](https://claude.com/docs/claude-science-in-claude/your-own-compute) |
 
-Installation of the skill for Claude Code (once per computer):
-
-```bash
-lab-orchestrator init-skill --out ~/.claude/skills/lab-orchestrator
-```
+The skill for Claude Code is installed by `lab-orchestrator setup`.
 
 Example request:
 
@@ -513,6 +526,7 @@ A task is complete only if it exits successfully **and** its declared outputs ex
 
 | Command | Description |
 | :--- | :--- |
+| `setup [--spec FILE] [--with-claude] [--no-agy] [--no-skill] [--yes]` | Install all missing requirements |
 | `doctor [--spec FILE] [--install-missing] [--yes] [--json]` | Verify the environment and campaign dependencies |
 | `submit <spec.json> [--job-id ID] [--install-missing] [--yes] [--skip-preflight]` | Start a detached campaign |
 | `run <spec.json> [--job-id ID] [--install-missing] [--yes] [--skip-preflight]` | Run a campaign in the foreground |
@@ -548,9 +562,9 @@ Scheduled monitoring from Antigravity chat:
 | Message or status | Resolution |
 | :--- | :--- |
 | `externally-managed-environment` | Install with `pipx` or within a virtual environment |
-| `agy` or `claude` `binary not found` | Install the tool on the computer that executes the campaign. See [AI tools and accounts](#ai-tools-and-accounts) |
+| `agy` or `claude` not found | Run `lab-orchestrator setup` on the computer that executes the campaign. The desktop applications do not include these command-line tools. See [AI tools and accounts](#ai-tools-and-accounts) |
 | `not signed in` | Sign in on the same computer, then run `lab-orchestrator resume <job_id>` |
-| `tmux` `is not installed or not on PATH` | Install `tmux`, or use `run` |
+| `tmux` `is not installed or not on PATH` | Run `lab-orchestrator setup`, or use `run` |
 | `running` with session `STOPPED` | The session ended or the computer restarted. Run `lab-orchestrator resume <job_id>` |
 | `state.json is locked` (Windows) | Another program holds the file. The campaign waits up to 5 minutes. Close the program, and run `resume` if the campaign has stopped |
 | `qc_blocked` | Review the issues listed by `status`. See [Stage 3 QC stop](#stage-3-qc-stop-qc_blocked) |

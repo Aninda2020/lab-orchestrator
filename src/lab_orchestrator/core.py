@@ -1712,6 +1712,8 @@ def _default_cli_paths(name: str) -> List[str]:
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
         paths.extend([
+            # Default folder of the official Antigravity CLI installer, which is not always added to PATH
+            str(Path(local_app) / name / "bin" / f"{name}.exe"),
             str(Path(local_app) / "Programs" / name / f"{name}.exe"),
             str(Path(local_app) / "Programs" / name / f"{name}.cmd"),
         ])
@@ -2837,7 +2839,7 @@ class CampaignRunner:
         if backend == "agy":
             exe = resolve_binary("agy", _default_cli_paths("agy"))
             if not exe:
-                raise RuntimeError("`agy` binary not found in PATH or ~/.local/bin.")
+                raise RuntimeError("`agy` binary not found in PATH or its default install folder.")
             exe_prefix = _resolve_llm_executable("agy", exe)
             resolved_model = resolve_agy_model(stage, task, self.spec)
             cmd = [*exe_prefix, "-p", cli_prompt, "--output-format", output_format, "--print-timeout", "0"]
@@ -4416,12 +4418,36 @@ def _build_tool_install_cmd(tool: str) -> Tuple[Optional[List[str]], Optional[st
     return None, f"Install '{tool}' and ensure it is on PATH"
 
 
+# Official installers of the AI command-line tools: (PowerShell script, POSIX shell script).
+# Both install into the user's own folder and need no administrator rights.
+_AI_CLI_INSTALLERS: Dict[str, Tuple[str, str]] = {
+    "agy": ("https://antigravity.google/cli/install.ps1", "https://antigravity.google/cli/install.sh"),
+    "claude": ("https://claude.ai/install.ps1", "https://claude.ai/install.sh"),
+}
+
+
+def _build_ai_cli_install_cmd(name: str) -> Tuple[Optional[List[str]], Optional[str]]:
+    """Return (auto_cmd, manual_hint) that runs the official installer of `agy` or `claude`."""
+    ps1_url, sh_url = _AI_CLI_INSTALLERS[name]
+    if os.name == "nt":
+        ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+        script = f"irm {ps1_url} | iex"
+        if ps_exe:
+            return [ps_exe, "-NoProfile", "-NonInteractive", "-Command", f"$ErrorActionPreference = 'Stop'; {script}"], None
+        return None, f"Run in PowerShell: {script}"
+    script = f"curl -fsSL {sh_url} | bash"
+    if shutil.which("bash") and shutil.which("curl"):
+        return ["bash", "-c", f"set -o pipefail; {script}"], None
+    return None, f"Install `curl` and `bash`, then run: {script}"
+
+
 def run_preflight(
     spec: Optional[Dict[str, Any]] = None,
     require_tmux: bool = False,
     install_missing: bool = False,
     assume_yes: bool = False,
     check_agy_auth: bool = False,
+    require_ai_clis: Tuple[str, ...] = (),
 ) -> Dict[str, Any]:
     """Run pre-flight environment and campaign checks, optionally installing missing dependencies."""
     checks: List[Dict[str, Any]] = []
@@ -4514,8 +4540,8 @@ def run_preflight(
         for st_name in STAGES_ORDER:
             for t in spec["stages"].get(st_name, []):
                 all_tasks.append((st_name, t))
-    uses_agy = any(t["backend"] == "agy" for _, t in all_tasks)
-    uses_claude = any(t["backend"] == "claude_cli" for _, t in all_tasks)
+    uses_agy = "agy" in require_ai_clis or any(t["backend"] == "agy" for _, t in all_tasks)
+    uses_claude = "claude" in require_ai_clis or any(t["backend"] == "claude_cli" for _, t in all_tasks)
 
     # 6. agy CLI (+ login status in doctor)
     agy_bin = resolve_binary("agy", _default_cli_paths("agy"))
@@ -4545,8 +4571,9 @@ def run_preflight(
             except Exception as exc:
                 _add("agy_auth", "warn", f"could not check login status ({exc})")
     elif uses_agy:
-        _add("agy_cli", "fail", "`agy` not found in PATH or ~/.local/bin (required by campaign)", blocking=True)
-        manual_actions.append("Install Antigravity CLI (`agy`) and run `agy login`.")
+        _add("agy_cli", "fail", "`agy` not found in PATH or its default install folder (the Antigravity desktop app does not include it)", blocking=True)
+        missing_installable.append({"kind": "ai_cli", "name": "agy"})
+        manual_actions.append("Run `lab-orchestrator setup` to install the Antigravity CLI (`agy`), then sign in with `agy login`.")
     else:
         _add("agy_cli", "info", "not found (optional unless a task uses backend 'agy')")
 
@@ -4563,8 +4590,9 @@ def run_preflight(
             else:
                 _add("claude_cli", "warn", str(exc))
     elif uses_claude:
-        _add("claude_cli", "fail", "`claude` CLI not found in PATH or ~/.local/bin (required by campaign)", blocking=True)
-        manual_actions.append("Install Claude Code CLI (`claude`) and sign in.")
+        _add("claude_cli", "fail", "`claude` CLI not found in PATH or ~/.local/bin", blocking=True)
+        missing_installable.append({"kind": "ai_cli", "name": "claude"})
+        manual_actions.append("Run `lab-orchestrator setup --with-claude` to install the Claude Code CLI (`claude`), then start `claude` once to sign in.")
     else:
         _add("claude_cli", "info", "not found (optional unless a task uses backend 'claude_cli')")
 
@@ -4726,6 +4754,7 @@ def run_preflight(
         pip_items = [m for m in missing_installable if m["kind"] == "pip"]
         conda_items = [m for m in missing_installable if m["kind"] == "conda"]
         tool_items = [m for m in missing_installable if m["kind"] == "tool"]
+        cli_items = [m for m in missing_installable if m["kind"] == "ai_cli"]
 
         if pip_items:
             if importlib.util.find_spec("pip") is not None:
@@ -4756,6 +4785,12 @@ def run_preflight(
                 plan_cmds.append(("tool", auto_cmd, [m]))
             elif manual_hint:
                 manual_actions.append(manual_hint)
+        for m in cli_items:
+            auto_cmd, manual_hint = _build_ai_cli_install_cmd(m["name"])
+            if auto_cmd:
+                plan_cmds.append(("ai_cli", auto_cmd, [m]))
+            elif manual_hint:
+                manual_actions.append(manual_hint)
 
         if plan_cmds:
             approved = assume_yes
@@ -4771,12 +4806,19 @@ def run_preflight(
                     approved = ans in ("y", "yes")
                 else:
                     manual_actions.append(
-                        "Non-interactive shell: re-run with `--install-missing --yes` to install missing dependencies."
+                        "Non-interactive shell: add `--yes` (with `setup` or `--install-missing`) to install missing dependencies."
                     )
 
             if approved:
                 for kind, cmd_list, items in plan_cmds:
-                    res = subprocess.run(cmd_list, capture_output=True, text=True)
+                    print(f"Installing {', '.join(it['name'] for it in items)} ...", file=sys.stderr, flush=True)
+                    try:
+                        res = subprocess.run(
+                            cmd_list, stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, encoding="utf-8", errors="replace",
+                        )
+                    except OSError as exc:
+                        res = subprocess.CompletedProcess(cmd_list, 1, "", str(exc))
                     installed.append({
                         "kind": kind,
                         "items": [it["name"] for it in items],
@@ -4795,6 +4837,7 @@ def run_preflight(
                     install_missing=False,
                     assume_yes=False,
                     check_agy_auth=check_agy_auth,
+                    require_ai_clis=require_ai_clis,
                 )
                 recheck["installed"] = installed
                 recheck["manual_actions"] = list(dict.fromkeys(manual_actions + recheck["manual_actions"]))
@@ -4828,6 +4871,61 @@ def _print_preflight_report(report: Dict[str, Any], stream: Any = None) -> None:
         print("Manual actions required:", file=out)
         for act in report["manual_actions"]:
             print(f"  - {act}", file=out)
+
+
+def _install_claude_skill() -> Tuple[bool, str]:
+    """Copy the bundled skill to the Claude Code skills folder, never replacing a file that differs."""
+    dest = Path.home() / ".claude" / "skills" / "lab-orchestrator" / "SKILL.md"
+    try:
+        content = (Path(__file__).resolve().parent / "assets" / "SKILL.md").read_text(encoding="utf-8")
+        if dest.exists():
+            if dest.read_text(encoding="utf-8", errors="replace") == content:
+                return True, f"Claude skill is up to date: {dest}"
+            return False, f"Claude skill kept unchanged (it differs from this version): {dest}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8", newline="\n")
+        return True, f"Claude skill installed: {dest}"
+    except OSError as exc:
+        return False, f"Claude skill not installed ({exc})"
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Install every missing requirement of this computer, and optionally of one campaign."""
+    spec: Optional[Dict[str, Any]] = None
+    if args.spec:
+        spec_path = Path(args.spec).expanduser().resolve()
+        if not spec_path.exists():
+            print(f"ERROR: spec file not found: {spec_path}", file=sys.stderr)
+            return 1
+        spec = normalize_spec(read_json(spec_path))
+    clis = tuple(n for n, on in (("agy", not args.no_agy), ("claude", args.with_claude)) if on)
+    report = run_preflight(
+        spec=spec,
+        require_tmux=os.name != "nt",
+        install_missing=True,
+        assume_yes=args.yes,
+        check_agy_auth=True,
+        require_ai_clis=clis,
+    )
+    # A missing sign-in is the one step that only the user can do, so it does not count as a failed setup
+    sign_in = [c for c in report["checks"] if c["name"] == "agy_auth" and c["status"] != "ok"]
+    failed = [c for c in report["checks"] if c["blocking"] and c["name"] != "agy_auth"]
+    report["ok"] = not failed
+    if sign_in:
+        report["manual_actions"] = [a for a in report["manual_actions"] if "agy login" not in a]
+    _print_preflight_report(report)
+    if not args.no_skill:
+        print(_install_claude_skill()[1])
+    if failed:
+        print("Setup is incomplete. See the failed checks above.")
+        return 1
+    if sign_in:
+        agy_bin = resolve_binary("agy", _default_cli_paths("agy")) or "agy"
+        login = "agy login" if shutil.which("agy") else (f'& "{agy_bin}" login' if os.name == "nt" else f"{shlex.quote(agy_bin)} login")
+        print(f"Setup is complete except for sign-in. Run once: {login}")
+        return 0
+    print("Setup is complete.")
+    return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -5444,6 +5542,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fg.add_argument("--yes", action="store_true", help="Approve auto-installation without interactive prompt")
     p_fg.add_argument("--skip-preflight", action="store_true", help="Skip preflight dependency checks")
     p_fg.set_defaults(func=cmd_run)
+
+    p_set = sub.add_parser("setup", help="Install all missing requirements, including the Antigravity CLI.")
+    p_set.add_argument("--spec", help="Also install the tools and packages declared in this campaign spec.json")
+    p_set.add_argument("--with-claude", action="store_true", help="Also install the Claude Code CLI")
+    p_set.add_argument("--no-agy", action="store_true", help="Do not install the Antigravity CLI")
+    p_set.add_argument("--no-skill", action="store_true", help="Do not install the Claude Code skill")
+    p_set.add_argument("--yes", action="store_true", help="Install without an interactive prompt")
+    p_set.set_defaults(func=cmd_setup)
 
     p_doc = sub.add_parser("doctor", help="Run pre-flight environment and optional campaign dependency checks.")
     p_doc.add_argument("--spec", help="Optional campaign spec.json to validate dependencies and routing")

@@ -2920,6 +2920,16 @@ class TestWindowsNative(unittest.TestCase):
                 out = run_ps(f"[string][char]0x394; $a = {py} 'print(chr(0x3bc))'; $a").stdout
                 self.assertEqual(out.split(), ["\u0394".encode("utf-8"), "\u03bc".encode("utf-8")])
 
+    def test_windows_agy_is_found_in_its_default_install_folder(self) -> None:
+        exe = self.root / "agy" / "bin" / "agy.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"MZ")
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.root), "PATH": "", "APPDATA": str(self.root / "none")}):
+            with mock.patch.object(core.Path, "home", return_value=self.root / "nohome"):
+                found = core.resolve_binary("agy", core._default_cli_paths("agy"))
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(found), exe)
+
     def test_windows_stop_during_lock_keeps_finished_work(self) -> None:
         # A task that finished while state.json was locked stays finished after a stop, and is not run again
         run_dir = self.root / "_orchestration" / "win_keep"
@@ -2947,6 +2957,69 @@ class TestWindowsNative(unittest.TestCase):
         log_txt = (run_dir / "logs" / "_orchestrator.log").read_text(encoding="utf-8")
         self.assertIn("lab-orchestrator resume win_keep", log_txt)
         self.assertNotIn("waiting up to 300 s", log_txt)
+
+
+class TestSetupCommand(unittest.TestCase):
+    def _setup(self, *args: str, install: bool = True) -> tuple:
+        """Run `setup` in an empty home, with a stand-in installer that creates a fake `agy`."""
+        with tempfile.TemporaryDirectory(prefix="lo_setup_", ignore_cleanup_errors=True) as tmp:
+            home = Path(tmp).resolve()
+            exe = home / ".local" / "bin" / ("agy.exe" if os.name == "nt" else "agy")
+            code = (
+                "import pathlib,shutil,sys; p=pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True); "
+                "shutil.copyfile(sys.executable, p) if sys.platform == 'win32' else p.write_text('#!/bin/sh\\nexit 1\\n'); p.chmod(0o755)"
+            )
+            cmd = [sys.executable, "-c", code, str(exe)] if install else [sys.executable, "-c", "raise SystemExit(5)"]
+            empty = home / "empty"
+            empty.mkdir()
+            calls = []
+
+            def builder(name: str) -> tuple:
+                calls.append(name)
+                return cmd, None
+
+            out = io.StringIO()
+            env = {"PATH": str(empty), "LOCALAPPDATA": str(home / "lad"), "APPDATA": str(home / "ad")}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(core.Path, "home", return_value=home), \
+                    mock.patch.object(core, "ORCHESTRATOR_HOME", home / "orch"), \
+                    mock.patch.object(core, "_build_ai_cli_install_cmd", side_effect=builder), \
+                    mock.patch.object(core, "_build_tool_install_cmd", return_value=(None, "install tmux")), \
+                    mock.patch.object(core.sys, "stdin", io.StringIO("")), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = core.main(["setup", *args])
+            skill = home / ".claude" / "skills" / "lab-orchestrator" / "SKILL.md"
+            return rc, out.getvalue(), calls, exe.exists(), skill.exists()
+
+    def test_setup_installs_agy_and_the_skill_and_asks_for_sign_in(self) -> None:
+        rc, out, calls, agy, skill = self._setup("--yes")
+        self.assertEqual(calls, ["agy"])
+        self.assertTrue(agy)
+        self.assertTrue(skill)
+        if os.name == "nt":  # elsewhere tmux is also required, and it is absent from the empty PATH
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Setup is complete except for sign-in", out)
+        self.assertIn("agy_cli                    OK", out)
+
+    def test_setup_never_installs_without_approval_and_reports_failures(self) -> None:
+        rc, out, _, agy, _ = self._setup()
+        self.assertEqual(rc, 1)
+        self.assertFalse(agy)
+        self.assertIn("--yes", out)
+        rc, out, calls, _, skill = self._setup("--yes", "--with-claude", "--no-skill", install=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls, ["agy", "claude"])
+        self.assertFalse(skill)
+        self.assertIn("Install failed", out)
+
+    def test_ai_cli_install_commands_use_the_official_https_installers(self) -> None:
+        for name, urls in core._AI_CLI_INSTALLERS.items():
+            for url in urls:
+                self.assertRegex(url, r"^https://(antigravity\.google/cli|claude\.ai)/install\.(ps1|sh)$")
+            with mock.patch.object(core.shutil, "which", side_effect=lambda n: n):
+                cmd, hint = core._build_ai_cli_install_cmd(name)
+            self.assertIsNone(hint)
+            self.assertIn(urls[0] if os.name == "nt" else urls[1], cmd[-1])
 
 
 class TestPythonPlaceholder(unittest.TestCase):

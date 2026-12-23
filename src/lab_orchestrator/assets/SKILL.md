@@ -13,7 +13,7 @@ The researcher interacts only through the conversation. Run every command yourse
 
 1. Clarify the research question, source data, and acceptance criteria.
 2. Write the campaign specification, summarize it in plain language, and state which accounts it will use.
-3. Run `doctor --spec`, resolve what you can, and then run `submit`.
+3. Run `lab-orchestrator setup --spec <file>` once per computer to install missing requirements. After the researcher approves the installation, add `--yes`. Then run `doctor --spec` and `submit`.
 4. Check `status` when asked or on a schedule. Report changes of state, not every check.
 5. Complete `external_handoff` tasks, including the Stage 3 audit, when `awaiting_external` appears.
 6. Run `collect` and present the audited results, with any limitations.
