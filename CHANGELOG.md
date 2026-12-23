@@ -12,6 +12,29 @@ Notable changes to this project are listed here. The format follows [Keep a Chan
 - **Opt-in bounded QC revision loop (`max_iterations`, default `1`, range `1..10`):** When `max_iterations > 1` and Stage 3 blocks, archives Round `k` artifacts to `rounds/round_0k/`, writes `03_qc/qc_feedback_round_0k.json`, feeds critique back to flagged Stage 2 tasks (explicitly noting that well-supported negative or null results are valid `supported` outcomes), and re-runs Stage 3. Stops early at `qc_blocked` on stagnation (identical blocking signature across consecutive rounds) or when `max_iterations` is reached.
 - **Quota wait pause (`max_retry_minutes`):** Optional cap on continuous `waiting_retry` time that pauses the campaign cleanly in `status = "quota_paused"` (exit code `4`), resumable via `lab-orchestrator resume <job_id>`.
 
+### Changed
+
+- Cross-model QC independence is on by default. A v0.1.0 campaign in which `agy` audits `agy` work now stops at preflight with `cross_model_qc`. Add an auditor from the other family, or set `"enforce_cross_model_qc": false`.
+- `submit` and `run` check the environment and campaign before starting. Use `--skip-preflight` to skip this.
+- `model_family` is accepted only on `shell` and `external_handoff` tasks.
+- `pip_packages` entries may not contain spaces, and `required_tools` entries may contain spaces only when they are full paths.
+
+### Fixed
+
+- `cancel` and `resume --force` stop only the runner process, not its whole process group, so a script, SLURM job, or CI step that started `lab-orchestrator run` keeps running.
+- Between revision rounds, and when an earlier stage runs again, old audit files are archived, including those named in `expected_outputs` or reported in a DONE marker, so they cannot pass as new audits.
+- A task waiting on a quota-paused task in the same stage stays pending instead of failing, so the campaign reports `quota_paused` (exit code `4`).
+- Family labels such as `Claude-Opus-5` or `Gemini in Antigravity` are recognised as `claude` and `gemini`.
+- An `agy`, `claude_cli`, or `shell` auditor cannot change its family with `"auditor_family"` in its audit file.
+- `same_model_family_audit` stops the campaign at once instead of using up revision rounds.
+- Stage 2 `external_handoff` tasks in a revision round get the QC feedback in their request, and their old outputs are archived.
+- `collect` leaves out files in `.stale/` folders and reports the round number.
+- `resume` refuses to start a second copy of a campaign that is still running in the foreground.
+- `cancel` handles `quota_paused` tasks, `resume` resets their retry count, and `status` explains the pause.
+- A real failure in one task is no longer reported as `quota_paused` because another task paused.
+- `doctor --spec` checks for `bash` when shell tasks use a command string, and treats a missing `agy` sign-in as blocking when the campaign uses `agy`.
+- Process checks on Windows no longer send a console interrupt.
+
 ## [0.1.0] - 2026-12-23
 
 First public release.

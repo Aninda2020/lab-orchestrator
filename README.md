@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/Aninda2020/lab-orchestrator/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aninda2020/lab-orchestrator/ci.yml?branch=main&style=flat-square&label=ci" alt="CI status"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-0B8F7A?style=flat-square" alt="Python 3.10 or newer"></a>
-  <a href="#what-you-need"><img src="https://img.shields.io/badge/needs-tmux%20%2B%20your%20AI%20tools-B86E00?style=flat-square" alt="Needs tmux and your AI tools"></a>
+  <a href="#what-you-need"><img src="https://img.shields.io/badge/needs-your%20AI%20tools-B86E00?style=flat-square" alt="Needs your AI tools"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4655D6?style=flat-square" alt="Apache 2.0 license"></a>
 </p>
 
@@ -53,7 +53,7 @@
 | :--- | :--- | :--- |
 | Linux (recommended) or macOS | Runs the campaign | |
 | Python 3.10 or newer | Runs `lab-orchestrator` | [python.org](https://www.python.org/downloads/) |
-| `tmux` | Keeps the campaign running after you disconnect | `sudo apt install tmux` or `brew install tmux` |
+| `tmux` (for `submit` only) | Keeps a detached campaign running after you disconnect. `run` works without it | `sudo apt install tmux` or `brew install tmux` |
 | `bash` | Runs `shell` tasks | Already on most systems |
 | `git` | Lets `pip` install from GitHub | `sudo apt install git` or `brew install git` |
 
@@ -257,7 +257,20 @@ logs/              One log per task, plus _orchestrator.log
 01_plan/  02_scientists/  03_qc/  04_final/
 ```
 
-Prompts, commands, and paths can use placeholders such as `{project_dir}`, `{run_dir}`, `{scientists_dir}`, `{qc_dir}`, `{final_dir}`, and `{output_file}`. In `shell` commands they are quoted for you.
+Prompts, commands, and paths can use placeholders such as `{project_dir}`, `{run_dir}`, `{scientists_dir}`, `{qc_dir}`, `{final_dir}`, and `{output_file}`. In a revision round, `{iteration}` is the round number and `{qc_feedback_file}` is the path of the latest QC feedback. In `shell` commands they are quoted for you.
+
+### Campaign settings
+
+| Setting | Default | What it does |
+| :--- | :--- | :--- |
+| `max_iterations` | `1` | Rounds of Stage 2 revision and re-audit before stopping at `qc_blocked` (1 to 10) |
+| `enforce_cross_model_qc` | `true` | Stop if a Gemini or Claude result is audited only by its own family |
+| `max_retry_minutes` | none | Pause as `quota_paused` after this many minutes of continuous rate-limit retries. Can also be set per task |
+| `required_tools` | `[]` | Programs that must be on `PATH`, or full paths to them, before the campaign starts |
+| `pip_packages`, `conda_packages` | `[]` | Packages that `doctor --install-missing` can install. Write each without spaces, such as `numpy>=1.26` |
+| `raw_data_paths` | `[]` | Input files and folders that must exist |
+
+The task settings `target_app` and `model_family` decide who counts as the author or auditor. See [Keep the auditor independent](#keep-the-auditor-independent-enforced-by-default).
 
 ## Default Model Routing Policy
 
@@ -324,6 +337,8 @@ The reason and the accepted problems are recorded in `state.json` and shown by `
 ### Keep the auditor independent (enforced by default)
 
 By default (`"enforce_cross_model_qc": true`), `lab-orchestrator` records each task's `author_family` (`gemini`, `claude`, `shell`, or `external`) and **blocks at `qc_blocked` (`same_model_family_audit`)** if a Stage 2 LLM task (`gemini` or `claude`) is audited only by the same model family in Stage 3. Have Claude audit Gemini's work and Gemini audit Claude's, as in the [default model routing](#default-model-routing-policy) and the example from `init-example`. Set `"enforce_cross_model_qc": false` in `spec.json` only if you intentionally want single-family review.
+
+**How each task's family is decided.** `agy` tasks count as `gemini` (or `claude` for an opted-in `claude-*` model), and `claude_cli` tasks count as `claude`. These two cannot be relabelled. A `shell` task counts as `shell` unless it sets `model_family`. An `external_handoff` task uses `model_family` if set, then its `target_app` (a name containing "Claude" counts as `claude`, and one containing "Gemini" or "Antigravity" counts as `gemini`), and otherwise counts as `external`. Only an `external` auditor may name its own family, with `"auditor_family"` in its audit file. Set `"target_app": "Claude Science"` on Claude Science handoffs so the check knows who did the work.
 
 ### Bounded QC revision loop (`max_iterations`)
 
@@ -392,6 +407,9 @@ To get updates during a long run, you can schedule a check in Antigravity chat:
 | Status is `running` but the session is `STOPPED` | The computer restarted or the session was closed. Run `lab-orchestrator resume <job_id>`. |
 | Status is `qc_blocked` | The audit found a problem. Read the list in `status`, then see [Stage 3 QC Stop](#stage-3-qc-stop-qc_blocked). |
 | `missing QC audit coverage for Stage 2 task` | Add that `task_id` to `audited_tasks` in an audit that really checked it. |
+| `same_model_family_audit` | A Gemini or Claude result was audited only by its own family. Add an auditor from the other family, or set `target_app` on a Claude Science handoff. |
+| Status is `quota_paused` | A task reached `max_retry_minutes` of rate-limit retries. Run `lab-orchestrator resume <job_id>` when the service recovers. Tasks that depend on it show `Waiting on quota-paused dependency`. |
+| `already running in foreground` | That campaign is still running in another terminal. Use `status`, or `resume --force` to stop it and start again. |
 | A task stays in `awaiting_external` | Write the files named in its `_REQUEST.md`. The marker needs `"status": "done"`, the right `task_id`, and outputs that exist. |
 | A task stays in `waiting_retry` | It hit a service limit or a temporary error and will retry by itself. `status` shows the reason and the wait. |
 | `pre-existing output(s) were not updated` | The task finished without changing a file it declared. Check the command, or list the file in `resume_files` if it is a checkpoint. |

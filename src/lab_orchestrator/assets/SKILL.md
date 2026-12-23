@@ -42,7 +42,7 @@ lab-orchestrator submit /path/to/campaign_spec.json
 lab-orchestrator run /path/to/campaign_spec.json
 ```
 
-`submit` runs a fast preflight check and returns immediately (<1s) with `job_id`, `run_dir`, and `tmux attach -t lab_<job_id>`. Pass `--install-missing` to install declared `required_tools`, `pip_packages`, or `conda_packages` safely before launch. Never poll in a tight shell loop or sleep in a notebook cell.
+`submit` runs a fast preflight check and returns immediately (<1s) with `job_id`, `run_dir`, and `tmux attach -t lab_<job_id>`. Pass `--install-missing` to install declared `required_tools`, `pip_packages`, or `conda_packages` safely before launch. `run` and `resume <job_id> --foreground` work without tmux. Use `--skip-preflight` only when you know why a check fails. Never poll in a tight shell loop or sleep in a notebook cell.
 
 ## 2. Check Status or Resume
 
@@ -95,6 +95,7 @@ When the Stage 3 QC task runs via `external_handoff`, atomically write `<run_dir
 ### Stage 3 QC Stop (`qc_blocked`), Cross-Model Independence & Bounded Revision
 
 - **Cross-model QC independence (`enforce_cross_model_qc: true` default):** A Stage 2 LLM task (`gemini` or `claude`) cannot be approved solely by an auditor from the same model family (`same_model_family_audit`).
+- **Model family:** `agy` tasks count as Gemini and `claude_cli` tasks as Claude, always. Set `"target_app": "Claude Science"` on Claude Science handoffs. An `external_handoff` auditor with neither `target_app` nor `model_family` should write `"auditor_family": "claude"` (or `"gemini"`) in its audit JSON.
 - **QC Stop (`qc_blocked`, exit code `3`):** If any audited claim has a verdict other than `"supported"`, `overall_status` is not `"pass"`, a Stage 2 task is missing from `audited_tasks`, a same-family audit conflict occurs, a QC JSON file is unreadable, or zero claims are found, the campaign halts before Stage 4. To continue, either correct the analysis/audit and run `lab-orchestrator resume <job_id>`, or ask the researcher to review and run `lab-orchestrator resume <job_id> --accept-qc "<reason>"`. Models must never invoke `--accept-qc` on their own.
 - **Opt-in bounded revision loop (`max_iterations`, default `1`, range `1..10`):** When `max_iterations > 1`, blocked rounds are archived to `rounds/round_0k/` with feedback written to `03_qc/qc_feedback_round_0k.json`, flagged Stage 2 tasks re-run (well-supported negative or null findings are valid `"supported"` outcomes), and Stage 3 re-audits. The loop stops early at `qc_blocked` on stagnation or when `max_iterations` is reached.
 - **Quota wait pause (`max_retry_minutes`):** Optional cap on continuous retry wait that pauses cleanly in `quota_paused` (exit code `4`), resumable via `lab-orchestrator resume <job_id>`.

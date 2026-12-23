@@ -75,11 +75,24 @@ def resolve_agy_model(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) ->
     return model
 
 
+def _normalize_family(value: Any, default: str = "external") -> str:
+    """Map a free-text family label (e.g. 'Claude-Opus-5', 'Gemini in Antigravity') to 'claude' or 'gemini'."""
+    s = str(value or "").strip().lower()
+    if not s:
+        return default
+    if "claude" in s or "anthropic" in s:
+        return "claude"
+    if "gemini" in s or "antigravity" in s:
+        return "gemini"
+    return s
+
+
 def _infer_model_family(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) -> str:
-    """Infer the model family ('gemini', 'claude', 'shell', 'external') for cross-model QC checks."""
-    explicit = task.get("model_family")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip().lower()
+    """Infer the model family ('gemini', 'claude', 'shell', 'external') for cross-model QC checks.
+
+    `agy` and `claude_cli` tasks are always classified from the backend and model, so a spec cannot
+    relabel them. `model_family` is honoured only for `shell` and `external_handoff` tasks.
+    """
     backend = task.get("backend")
     if backend == "agy":
         model = str(task.get("model") or DEFAULT_AGY_MODELS.get(stage, "gemini-4-neon-high")).strip().lower()
@@ -88,15 +101,13 @@ def _infer_model_family(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) 
         return "gemini"
     if backend == "claude_cli":
         return "claude"
+    explicit = task.get("model_family")
     if backend == "shell":
-        return "shell"
+        return _normalize_family(explicit, "shell")
     if backend == "external_handoff":
-        target = str(task.get("target_app") or "").lower()
-        if "claude" in target:
-            return "claude"
-        if "gemini" in target or "antigravity" in target:
-            return "gemini"
-        return "external"
+        if isinstance(explicit, str) and explicit.strip():
+            return _normalize_family(explicit)
+        return _normalize_family(task.get("target_app"), "external")
     return "unknown"
 
 
@@ -653,6 +664,50 @@ def _terminate_verified_pgid(
             pass
 
 
+def _pid_is_zombie(pid: int) -> bool:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return raw[raw.rfind(")") + 2 :].split()[0] == "Z"
+    except Exception:
+        return False
+
+
+def _terminate_verified_pid(
+    pid: Optional[int],
+    expected_starttime: Optional[str],
+    grace_sec: float = 8.0,
+    expected_boot_id: Optional[str] = None,
+) -> None:
+    """Terminate ONE verified process with SIGTERM -> SIGKILL, never its process group.
+
+    Used for the orchestrator runner. A foreground runner shares its process group with whatever
+    started it (a batch script, SLURM job, or CI step), so signalling the group would stop the
+    caller too. Workers run in their own sessions and are stopped separately.
+    """
+    if not pid or pid <= 0 or not is_pid_alive(pid):
+        return
+    cur_boot = _get_boot_id()
+    if cur_boot and expected_boot_id and expected_boot_id != cur_boot:
+        return
+    if Path("/proc").is_dir() and (not expected_starttime or _get_pid_starttime(pid) != expected_starttime):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        return
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        if not is_pid_alive(pid) or _pid_is_zombie(pid):
+            return
+        time.sleep(0.1)
+    if Path("/proc").is_dir() and _get_pid_starttime(pid) != expected_starttime:
+        return
+    try:
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    except Exception:
+        pass
+
+
 def _tmux_target(session_name: str) -> str:
     """Return exact tmux target name (`=name`) to prevent prefix matching."""
     return session_name if session_name.startswith("=") else f"={session_name}"
@@ -974,8 +1029,14 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
             out_list.append(s)
         return out_list
 
-    required_tools = _validate_str_list("required_tools", reject_chars=" \t\n\r;|&$`<>")
-    pip_packages = _validate_str_list("pip_packages", pattern=r"[A-Za-z0-9][A-Za-z0-9._\-\[\],<>=!~ ]*")
+    required_tools = _validate_str_list("required_tools", reject_chars="\t\n\r;|&$`<>")
+    for tool in required_tools:
+        if " " in tool and "/" not in tool and "\\" not in tool:
+            raise ValueError(
+                f"spec.json 'required_tools' entry {tool!r} contains a space; "
+                "give the full path for an executable in a folder whose name has spaces."
+            )
+    pip_packages = _validate_str_list("pip_packages", pattern=r"[A-Za-z0-9][A-Za-z0-9._\-\[\],<>=!~]*")
     conda_packages = _validate_str_list("conda_packages", pattern=r"[A-Za-z0-9][A-Za-z0-9._\-<>=!~*]*")
 
     normalized_stages: Dict[str, List[Dict[str, Any]]] = {}
@@ -1043,6 +1104,11 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
             if "model_family" in nt and nt["model_family"] is not None:
                 if not isinstance(nt["model_family"], str) or not nt["model_family"].strip():
                     raise ValueError(f"Task '{tid}' field 'model_family' must be a non-empty string.")
+                if backend in ("agy", "claude_cli"):
+                    raise ValueError(
+                        f"Task '{tid}' field 'model_family' is only allowed for 'shell' and 'external_handoff' tasks; "
+                        f"the family of '{backend}' tasks is set by the backend and model."
+                    )
             norm_tasks.append(nt)
         normalized_stages[stage_name] = norm_tasks
 
@@ -1996,6 +2062,7 @@ class CampaignRunner:
         remaining = {t["task_id"]: t for t in tasks}
         completed_ok: set[str] = set()
         failed_ids: set[str] = set()
+        blocked_ids: set[str] = set()
 
         # Identify tasks that must run, then propagate dirty status to same-stage dependents
         dirty_ids: set[str] = set()
@@ -2063,9 +2130,19 @@ class CampaignRunner:
                     deps = remaining[tid].get("depends_on", [])
                     # Dependencies from earlier stages are already satisfied; check intra-stage deps
                     intra_deps = [d for d in deps if d in self.state["tasks"] and self.state["tasks"][d]["stage"] == stage_name]
-                    if any(d in failed_ids for d in intra_deps):
-                        self.update_task(tid, status="failed", last_error=f"Upstream dependency failed: {intra_deps}")
-                        failed_ids.add(tid)
+                    bad_deps = [d for d in intra_deps if d in failed_ids or d in blocked_ids]
+                    if bad_deps:
+                        really_failed = [
+                            d for d in bad_deps
+                            if d not in blocked_ids and self.state["tasks"][d]["status"] != "quota_paused"
+                        ]
+                        if really_failed:
+                            self.update_task(tid, status="failed", last_error=f"Upstream dependency failed: {really_failed}")
+                            failed_ids.add(tid)
+                        else:
+                            # Waiting on a quota-paused task is not a failure; resume runs this task later
+                            self.update_task(tid, status="pending", last_error=f"Waiting on quota-paused dependency: {bad_deps}")
+                            blocked_ids.add(tid)
                         del remaining[tid]
                         continue
                     if all(d in completed_ok for d in intra_deps):
@@ -2098,7 +2175,32 @@ class CampaignRunner:
                     else:
                         failed_ids.add(tid)
 
-        return (len(failed_ids) == 0) and (not self.stop_event.is_set())
+        return (len(failed_ids) == 0) and (not blocked_ids) and (not self.stop_event.is_set())
+
+    def _declared_artifact_paths(self, task: Dict[str, Any]) -> List[Path]:
+        """All declared output paths of a task, including `expected_outputs` of `external_handoff` tasks."""
+        paths = list(self.expected_output_paths(task))
+        if task["backend"] == "external_handoff":
+            bvars = self._base_vars(task)
+            for item in task.get("expected_outputs") or []:
+                p = Path(safe_substitute(str(item), bvars))
+                paths.append(p if p.is_absolute() else (self.run_dir / p))
+        return list(dict.fromkeys(paths))
+
+    def _archive_qc_artifacts(self, qc_task: Dict[str, Any], previous_outputs: List[str]) -> None:
+        """Move a QC task's old DONE marker and audit files inside 03_qc/ to 03_qc/.stale/ so they cannot be reused."""
+        qc_dir = self.run_dir / "03_qc"
+        qc_root = qc_dir.resolve()
+        _archive_file(qc_dir / f"{qc_task['task_id']}_DONE.json", qc_dir)
+        candidates = self._declared_artifact_paths(qc_task) + [Path(x) for x in previous_outputs]
+        for p in dict.fromkeys(candidates):
+            if p.name == "qc_summary.json" or p.name.startswith("qc_feedback_round_"):
+                continue
+            try:
+                p.resolve().relative_to(qc_root)
+            except ValueError:
+                continue
+            _archive_file(p, qc_dir)
 
     def _aggregate_qc_summary(self) -> None:
         """Aggregate Stage 3 QC JSON verdicts into 03_qc/qc_summary.json."""
@@ -2135,9 +2237,7 @@ class CampaignRunner:
                         _collect_audited_ids(data.get("audited_task"), file_covered)
                         _collect_audited_ids(data.get("audited_tasks"), file_covered)
                         if qc_default_family == "external":
-                            file_auditor_family = (
-                                str(data.get("auditor_family") or "").strip().lower() or "external"
-                            )
+                            file_auditor_family = _normalize_family(data.get("auditor_family"), "external")
                         else:
                             file_auditor_family = qc_default_family
                         claims = data.get("claims")
@@ -2353,6 +2453,9 @@ class CampaignRunner:
         if upstream_changed or stage_name in pending_inv:
             self.log(f"Upstream stage re-executed; invalidating Stage {stage_name} checkpoints.")
             stage_dir = self.run_dir / stage_name
+            prev_outputs = {
+                t["task_id"]: list(self.state["tasks"][t["task_id"]].get("output_files") or []) for t in tasks
+            }
             with self.lock:
                 for t in tasks:
                     ts = self.state["tasks"][t["task_id"]]
@@ -2367,14 +2470,10 @@ class CampaignRunner:
             self.save_state()
             if self.resume or int(self.state.get("iteration", 1)) > 1:
                 for t in tasks:
-                    _archive_file(stage_dir / f"{t['task_id']}_DONE.json", stage_dir)
                     if stage_name == "03_qc":
-                        for p in self.expected_output_paths(t):
-                            try:
-                                p.resolve().relative_to(stage_dir.resolve())
-                                _archive_file(p, stage_dir)
-                            except ValueError:
-                                pass
+                        self._archive_qc_artifacts(t, prev_outputs.get(t["task_id"], []))
+                    else:
+                        _archive_file(stage_dir / f"{t['task_id']}_DONE.json", stage_dir)
 
         if stage_name == "02_scientists":
             workers = self.spec.get("max_parallel_scientists", 4)
@@ -2524,7 +2623,9 @@ class CampaignRunner:
                         f"starting revision round {current_iter + 1} for Stage 2 task(s): {sorted(flagged_sci)}"
                     )
                     sci_dir = self.run_dir / "02_scientists"
-                    qc_dir = self.run_dir / "03_qc"
+                    prev_outputs = {
+                        tid: list(ts.get("output_files") or []) for tid, ts in self.state["tasks"].items()
+                    }
                     with self.lock:
                         history.append({
                             "round": current_iter,
@@ -2557,12 +2658,13 @@ class CampaignRunner:
                         if t["task_id"] in flagged_sci:
                             _archive_file(sci_dir / f"{t['task_id']}_DONE.json", sci_dir)
                             if t["backend"] == "external_handoff":
-                                bvars = self._base_vars(t)
                                 ext_outs = [
-                                    Path(safe_substitute(str(p), bvars))
-                                    for p in (t.get("expected_outputs") or t.get("output_files") or [])
+                                    p for p in dict.fromkeys(
+                                        self._declared_artifact_paths(t)
+                                        + [Path(x) for x in prev_outputs.get(t["task_id"], [])]
+                                    )
+                                    if not p.name.endswith("_DONE.json")
                                 ]
-                                ext_outs = [p if p.is_absolute() else (self.run_dir / p) for p in ext_outs]
                                 protected_ext = self._protected_outputs(t, ext_outs)
                                 for p in ext_outs:
                                     if p.resolve() in protected_ext:
@@ -2573,13 +2675,7 @@ class CampaignRunner:
                                     except ValueError:
                                         pass
                     for qt in qc_tasks:
-                        _archive_file(qc_dir / f"{qt['task_id']}_DONE.json", qc_dir)
-                        for p in self.expected_output_paths(qt):
-                            try:
-                                p.resolve().relative_to(qc_dir.resolve())
-                                _archive_file(p, qc_dir)
-                            except ValueError:
-                                pass
+                        self._archive_qc_artifacts(qt, prev_outputs.get(qt["task_id"], []))
                     upstream_changed = False
                     continue
                 break
@@ -3350,7 +3446,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     except OSError:
                         pass
             t["stashed_outputs"] = {}
-    _terminate_verified_pgid(
+    # Stop only the runner process itself: a foreground runner shares its process group with its caller
+    _terminate_verified_pid(
         state.get("orchestrator_pid"),
         state.get("orchestrator_pid_starttime"),
         expected_boot_id=state.get("orchestrator_boot_id"),
@@ -3497,7 +3594,8 @@ def cmd_cancel(args: argparse.Namespace) -> int:
                 expected_boot_id=t.get("boot_id"),
                 proc_token=t.get("proc_token"),
             )
-        _terminate_verified_pgid(orch_pid, orch_start, expected_boot_id=orch_boot)
+        # Stop only the runner process itself: a foreground runner shares its process group with its caller
+        _terminate_verified_pid(orch_pid, orch_start, expected_boot_id=orch_boot)
 
         if not is_fg and tmux_session_exists(session_name):
             subprocess.run(

@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1379,6 +1380,199 @@ class TestV020Features(unittest.TestCase):
                 rep_auth = core.run_preflight(spec=spec_agy, require_tmux=False, check_agy_auth=True)
                 self.assertFalse(rep_auth["ok"])
                 self.assertTrue(any(c["name"] == "agy_auth" and c["blocking"] for c in rep_auth["checks"]))
+
+    # ---- Regression tests for the v0.2.0 review findings ----
+
+    def _wait_state(self, run_dir: Path, pred, timeout: float = 30.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                st = core.read_json(run_dir / "state.json")
+                if pred(st):
+                    return st
+            except Exception:
+                pass
+            time.sleep(0.1)
+        self.fail("timed out waiting for campaign state")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "needs a POSIX system with bash")
+    def test_cancel_foreground_spares_parent_script(self) -> None:
+        spec_file = self.root / "fg_parent.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "fg_parent",
+            "project_dir": str(self.root),
+            "stages": {"02_scientists": [{"task_id": "s1", "backend": "shell", "command": [sys.executable, "-c", "import time; time.sleep(300)"]}]},
+        }), encoding="utf-8")
+        marker = self.root / "parent_survived"
+        src_dir = str(Path(core.__file__).resolve().parent.parent)
+        env = dict(os.environ, LAB_ORCH_HOME=str(self.orch_home), PYTHONPATH=src_dir)
+        line = (
+            " ".join(shlex.quote(x) for x in [sys.executable, "-m", "lab_orchestrator", "run", str(spec_file), "--job-id", "fg_parent"])
+            + "; echo ok > " + shlex.quote(str(marker))
+        )
+        wrapper = subprocess.Popen(
+            ["bash", "-c", line], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+        run_dir = self.root / "_orchestration" / "fg_parent"
+        st = self._wait_state(run_dir, lambda s: s["tasks"]["s1"]["pid"])
+        worker_pid = st["tasks"]["s1"]["pid"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["cancel", "fg_parent"]), 0)
+        wrapper.wait(timeout=30)
+        self.assertTrue(marker.exists(), "the script that started `run` must keep running after cancel")
+        self.assertFalse(core.is_pid_alive(worker_pid))
+        self.assertEqual(core.read_json(run_dir / "state.json")["status"], "cancelled")
+
+    def test_handoff_qc_expected_outputs_archived_between_rounds(self) -> None:
+        import threading
+        spec_file = self.root / "ho_rounds.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "ho_rounds",
+            "project_dir": str(self.root),
+            "max_iterations": 2,
+            "external_poll_seconds": 1,
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s1", "backend": "shell",
+                    "command": [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('it=' + sys.argv[2])", "{output_file}", "{iteration}"],
+                    "output_file": "02_scientists/s1.txt",
+                }],
+                "03_qc": [
+                    {"task_id": "qa", "backend": "external_handoff", "target_app": "Claude Science",
+                     "instructions": "audit", "expected_outputs": ["{qc_dir}/qa_audit.json"]},
+                    {"task_id": "qb", "backend": "shell",
+                     "command": [
+                         sys.executable, "-c",
+                         ("import json, sys; it = int(sys.argv[2]); ok = it >= 2; "
+                          "open(sys.argv[1], 'w').write(json.dumps({'audited_tasks': ['s1'], 'overall_status': 'pass' if ok else 'revise', "
+                          "'claims': [{'claim': 'r' + str(it), 'verdict': 'supported' if ok else 'needs_rewording'}]}))"),
+                         "{output_file}", "{iteration}",
+                     ],
+                     "output_file": "03_qc/qb.json"},
+                ],
+            },
+        }), encoding="utf-8")
+        run_dir = self.root / "_orchestration" / "ho_rounds"
+        req, done, aud = (run_dir / "03_qc" / n for n in ("qa_REQUEST.md", "qa_DONE.json", "qa_audit.json"))
+        seen = {}
+        pass_audit = json.dumps({"audited_tasks": ["s1"], "overall_status": "pass", "claims": [{"claim": "c", "verdict": "supported"}]})
+
+        def responder() -> None:
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline and not req.exists():
+                time.sleep(0.05)
+            aud.write_text(pass_audit, encoding="utf-8")
+            done.write_text(json.dumps({"task_id": "qa", "status": "done"}), encoding="utf-8")
+            first = req.stat().st_mtime_ns
+            while time.monotonic() < deadline:
+                if req.exists() and req.stat().st_mtime_ns != first and not done.exists():
+                    seen["stale_audit_present"] = aud.exists()
+                    aud.write_text(pass_audit, encoding="utf-8")
+                    done.write_text(json.dumps({"task_id": "qa", "status": "done"}), encoding="utf-8")
+                    return
+                time.sleep(0.05)
+
+        th = threading.Thread(target=responder, daemon=True)
+        th.start()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.main(["run", str(spec_file), "--job-id", "ho_rounds"])
+        th.join(timeout=5)
+        self.assertEqual(rc, 0)
+        self.assertIs(seen.get("stale_audit_present"), False, "round-1 audit must be archived before round 2")
+        self.assertTrue(any(p.name.startswith("qa_audit.json.") for p in (run_dir / "03_qc" / ".stale").iterdir()))
+
+    def test_archive_qc_artifacts_covers_expected_and_reported_outputs(self) -> None:
+        run_dir = self.root / "_orchestration" / "arch_qc"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        spec = core.normalize_spec({
+            "campaign_name": "arch_qc",
+            "project_dir": str(self.root),
+            "stages": {"03_qc": [{"task_id": "qa", "backend": "external_handoff", "instructions": "x",
+                                  "expected_outputs": ["{qc_dir}/qa_audit.json"]}]},
+        })
+        state = core.make_initial_state(spec, "arch_qc", run_dir, "foreground")
+        core.atomic_write_json(run_dir / "spec.json", spec)
+        core.atomic_write_json(run_dir / "state.json", state)
+        qc = run_dir / "03_qc"
+        for name in ("qa_DONE.json", "qa_audit.json", "reported.json", "qc_summary.json", "qc_feedback_round_01.json"):
+            (qc / name).write_text("{}", encoding="utf-8")
+        runner = core.CampaignRunner(run_dir)
+        runner._archive_qc_artifacts(spec["stages"]["03_qc"][0], [str(qc / "reported.json")])
+        for gone in ("qa_DONE.json", "qa_audit.json", "reported.json"):
+            self.assertFalse((qc / gone).exists(), gone)
+        for kept in ("qc_summary.json", "qc_feedback_round_01.json"):
+            self.assertTrue((qc / kept).exists(), kept)
+
+    def test_quota_pause_with_same_stage_dependent_reports_quota_paused(self) -> None:
+        spec_file = self.root / "qp_dep.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "qp_dep",
+            "project_dir": str(self.root),
+            "max_retry_minutes": 0.001,
+            "backoff_schedule": [0.2],
+            "stages": {"02_scientists": [
+                {"task_id": "a", "backend": "shell", "retry_exit_codes": [75], "command": [sys.executable, "-c", "import sys; sys.exit(75)"]},
+                {"task_id": "b", "backend": "shell", "depends_on": ["a"], "command": [sys.executable, "-c", "print(1)"]},
+                {"task_id": "c", "backend": "shell", "depends_on": ["b"], "command": [sys.executable, "-c", "print(1)"]},
+            ]},
+        }), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.main(["run", str(spec_file), "--job-id", "qp_dep"])
+        self.assertEqual(rc, 4)
+        st = core.read_json(self.root / "_orchestration" / "qp_dep" / "state.json")
+        self.assertEqual(st["status"], "quota_paused")
+        self.assertEqual(st["tasks"]["a"]["status"], "quota_paused")
+        for dep in ("b", "c"):
+            self.assertEqual(st["tasks"][dep]["status"], "pending")
+            self.assertIn("Waiting on quota-paused dependency", st["tasks"][dep]["last_error"])
+
+    def test_family_labels_normalised_and_model_family_scoped(self) -> None:
+        self.assertEqual(core._normalize_family("Claude-Opus-5"), "claude")
+        self.assertEqual(core._normalize_family("Gemini in Antigravity"), "gemini")
+        self.assertEqual(core._normalize_family("", "external"), "external")
+        for backend in ("agy", "claude_cli"):
+            with self.assertRaises(ValueError):
+                core.normalize_spec({
+                    "project_dir": str(self.root),
+                    "stages": {"03_qc": [{"task_id": "q", "backend": backend, "prompt": "x", "model_family": "claude"}]},
+                })
+        # Even if model_family reaches an agy task directly, it is ignored
+        self.assertEqual(core._infer_model_family("03_qc", {"task_id": "q", "backend": "agy", "model_family": "claude"}, {}), "gemini")
+
+        run_dir = self.root / "_orchestration" / "fam_norm"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        qc_file = run_dir / "03_qc" / "qx.json"
+        qc_file.write_text(json.dumps({
+            "auditor_family": "Claude-Opus-5", "audited_tasks": ["sc"], "overall_status": "pass",
+            "claims": [{"claim": "c", "verdict": "supported"}],
+        }), encoding="utf-8")
+        spec = core.normalize_spec({
+            "campaign_name": "fam_norm",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{"task_id": "sc", "backend": "claude_cli", "prompt": "x"}],
+                "03_qc": [{"task_id": "qx", "backend": "external_handoff", "instructions": "x", "output_files": [str(qc_file)]}],
+            },
+        })
+        state = core.make_initial_state(spec, "fam_norm", run_dir, "foreground")
+        state["tasks"]["qx"]["output_files"] = [str(qc_file)]
+        core.atomic_write_json(run_dir / "spec.json", spec)
+        core.atomic_write_json(run_dir / "state.json", state)
+        core.CampaignRunner(run_dir)._aggregate_qc_summary()
+        summary = core.read_json(run_dir / "03_qc" / "qc_summary.json")
+        self.assertEqual(summary["audits"][0]["auditor_family"], "claude")
+        self.assertTrue(any("same_model_family_audit" in b["reason"] for b in summary["blocking"]))
+
+    def test_package_and_tool_entry_validation(self) -> None:
+        base = {"project_dir": str(self.root), "stages": {"02_scientists": [{"task_id": "a", "backend": "shell", "command": ["true"]}]}}
+        for bad in ({"pip_packages": ["numpy --pre"]}, {"pip_packages": ["numpy >= 1.0"]}, {"required_tools": ["my tool"]}):
+            with self.assertRaises(ValueError):
+                core.normalize_spec(dict(base, **bad))
+        ok = core.normalize_spec(dict(base, pip_packages=["numpy>=1.26", "scikit-learn[all]"], required_tools=["/opt/My Tools/bin/x"]))
+        self.assertEqual(ok["required_tools"], ["/opt/My Tools/bin/x"])
 
 
 if __name__ == "__main__":
