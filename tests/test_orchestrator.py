@@ -1870,6 +1870,57 @@ class TestV020Features(unittest.TestCase):
         spec["stages"]["03_qc"].append({"task_id": "q2", "backend": "shell", "command": [sys.executable, "-c", "import json,sys; open(sys.argv[1],'w').write(json.dumps({'audited_tasks':['s'],'overall_status':'pass','claims':[{'claim':'c2','verdict':'supported'}]}))", "{output_file}"], "output_file": "03_qc/q2.json"})
         core.atomic_write_json(run_dir / "spec.json", spec)
         core.atomic_write_json(run_dir / "state.json", state)
+        # Test cross-platform UTF-8-BOM / UTF-16 JSON reading (PowerShell `>` and Set-Content)
+        for enc_name, enc in (("utf8_bom", "utf-8-sig"), ("utf16_le", "utf-16"), ("utf16_be", "utf-16-be")):
+            jf = self.root / f"bom_{enc_name}.json"
+            raw_txt = json.dumps({"task_id": "t1", "status": "done", "val": "Δ"})
+            if enc == "utf-16-be":
+                jf.write_bytes(b"\xfe\xff" + raw_txt.encode("utf-16-be"))
+            else:
+                jf.write_bytes(raw_txt.encode(enc))
+            loaded = core.read_json(jf)
+            self.assertEqual(loaded["status"], "done")
+            self.assertEqual(loaded["val"], "Δ")
+
+        # Test PowerShell adjacent-token quoting & Unicode smart quotes (cross-platform pure function)
+        self.assertEqual(
+            core.safe_powershell_substitute("cat {run_dir}/x.json", {"run_dir": r"C:\a b"}),
+            r"cat 'C:\a b/x.json'",
+        )
+        self.assertEqual(
+            core.safe_powershell_substitute("cat {project_dir}/data.tsv", {"project_dir": "D:\\lab\u2019s dir"}),
+            "cat 'D:\\lab\u2019\u2019s dir/data.tsv'",
+        )
+        self.assertEqual(
+            core.safe_powershell_substitute("<# don't #> echo {output_file}", {"output_file": r"D:\a b\o.txt"}),
+            r"<# don't #> echo 'D:\a b\o.txt'",
+        )
+
+        # Test POSIX migration when resuming a Windows-created windows-detached campaign without --foreground
+        if os.name == "posix":
+            mig_dir = self.root / "_orchestration" / "win_to_lin"
+            for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+                (mig_dir / sub).mkdir(parents=True, exist_ok=True)
+            spec_m = core.normalize_spec({
+                "campaign_name": "win_to_lin",
+                "project_dir": str(self.root),
+                "stages": {"02_scientists": [{"task_id": "s1", "backend": "shell", "command": ["true"]}]},
+            })
+            st_m = core.make_initial_state(spec_m, "win_to_lin", mig_dir, "windows-detached")
+            st_m["status"] = "cancelled"
+            core.atomic_write_json(mig_dir / "spec.json", spec_m)
+            core.atomic_write_json(mig_dir / "state.json", st_m)
+            core.register_job("win_to_lin", self.root, mig_dir, "windows-detached", "win_to_lin")
+            with mock.patch("lab_orchestrator.core.spawn_tmux_runner", return_value="lab_win_to_lin") as m_tmux, \
+                 mock.patch("lab_orchestrator.core.spawn_detached_windows_runner") as m_win:
+                ns_m = core.build_parser().parse_args(["resume", "win_to_lin", "--project-dir", str(self.root)])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_m = core.cmd_resume(ns_m)
+            self.assertEqual(rc_m, 0)
+            m_tmux.assert_called_once()
+            m_win.assert_not_called()
+            self.assertEqual(core.read_json(mig_dir / "state.json")["tmux_session"], "lab_win_to_lin")
+
         rc = core.CampaignRunner(run_dir, resume=True).run()
         self.assertEqual(rc, 0)
         self.assertEqual(core.read_json(run_dir / "state.json")["status"], "done")
@@ -2282,13 +2333,14 @@ class TestWindowsNative(unittest.TestCase):
         self.assertEqual(core.read_json(run_dir / "state.json")["status"], "done")
 
     def test_windows_cmd_shim_agy_backend_and_routing_policy(self) -> None:
-        shim_dir = self.root / "win_bin"
+        # 1. Raw un-unwrappable .cmd launcher for `agy` MUST be refused (blocks cmd.exe injection)
+        shim_dir = self.root / "win_bin_raw"
         shim_dir.mkdir()
         agy_cmd = shim_dir / "agy.cmd"
-        agy_cmd.write_text('@echo off\r\necho {"response": "win_agy_ok"}\r\n', encoding="utf-8")
-        env_with_shim = dict(self.env)
-        env_with_shim["PATH"] = f"{shim_dir}{os.pathsep}{env_with_shim.get('PATH', '')}"
-        env_with_shim.pop("LAB_ORCH_ALLOW_PARTNER_MODELS", None)
+        agy_cmd.write_text('@echo off\r\necho {"response": "should_not_run"}\r\n', encoding="utf-8")
+        env_raw = dict(self.env)
+        env_raw["PATH"] = f"{shim_dir}{os.pathsep}{env_raw.get('PATH', '')}"
+        env_raw.pop("LAB_ORCH_ALLOW_PARTNER_MODELS", None)
 
         spec_ok = self.root / "win_agy.json"
         spec_ok.write_text(json.dumps({
@@ -2298,20 +2350,70 @@ class TestWindowsNative(unittest.TestCase):
                 "02_scientists": [{
                     "task_id": "g1",
                     "backend": "agy",
-                    "prompt": "Compute summary.",
+                    "prompt": 'Check 5" gel & echo PWNED %PATH%',
                     "output_file": "02_scientists/g1.md",
                 }],
             },
         }), encoding="utf-8")
-        res = subprocess.run(
-            [sys.executable, "-m", "lab_orchestrator", "run", str(spec_ok), "--job-id", "win_agy"],
-            env=env_with_shim, cwd=str(self.root), capture_output=True, text=True, timeout=30,
+        res_doc = subprocess.run(
+            [sys.executable, "-m", "lab_orchestrator", "doctor", "--spec", str(spec_ok), "--json"],
+            env=env_raw, cwd=str(self.root), capture_output=True, text=True, timeout=30,
         )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        out_md = self.root / "_orchestration" / "win_agy" / "02_scientists" / "g1.md"
-        self.assertEqual(out_md.read_text(encoding="utf-8").strip(), "win_agy_ok")
+        self.assertEqual(res_doc.returncode, 1)
+        doc_payload = json.loads(res_doc.stdout)
+        self.assertTrue(any(c["name"] == "agy_cli" and c["blocking"] for c in doc_payload["checks"]))
 
-        # Claude model on agy remains strictly blocked on Windows
+        res_refused = subprocess.run(
+            [sys.executable, "-m", "lab_orchestrator", "run", str(spec_ok), "--job-id", "win_agy_raw", "--skip-preflight"],
+            env=env_raw, cwd=str(self.root), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res_refused.returncode, 1)
+        st_raw = core.read_json(self.root / "_orchestration" / "win_agy_raw" / "state.json")
+        self.assertIn("batch launcher", st_raw["tasks"]["g1"]["last_error"])
+
+        # 2. Standard npm-style .cmd shim pointing to a JS script + node.exe unwraps directly (no cmd.exe)
+        npm_dir = self.root / "win_bin_npm"
+        js_dir = npm_dir / "node_modules" / "fake-agy"
+        js_dir.mkdir(parents=True)
+        (js_dir / "cli.js").write_text("console.log('ok');\n", encoding="utf-8")
+        (npm_dir / "node.exe").write_bytes(b"MZ")  # existence check only for unit-level unwrap test
+        npm_cmd = npm_dir / "agy.cmd"
+        npm_cmd.write_text(
+            '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\fake-agy\\cli.js" %*\r\n',
+            encoding="utf-8",
+        )
+        unwrapped = core._resolve_windows_cmd_shim(str(npm_cmd))
+        self.assertIsNotNone(unwrapped)
+        self.assertEqual(Path(unwrapped[0]).resolve(), (npm_dir / "node.exe").resolve())
+        self.assertEqual(Path(unwrapped[1]).resolve(), (js_dir / "cli.js").resolve())
+
+        # 3. Direct .exe (mocked via python executable) passes hostile prompt safely with --model intact
+        capture_file = self.root / "argv_capture.json"
+        fake_agy_py = self.root / "fake_agy.py"
+        fake_agy_py.write_text(
+            "import json, pathlib, sys\n"
+            "pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]), encoding='utf-8')\n"
+            "print(json.dumps({'response': 'safe_agy_ok'}))\n",
+            encoding="utf-8",
+        )
+        run_dir = self.root / "_orchestration" / "win_agy_safe"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        spec_safe = core.normalize_spec(json.loads(spec_ok.read_text(encoding="utf-8")))
+        st_safe = core.make_initial_state(spec_safe, "win_agy_safe", run_dir, "foreground")
+        core.atomic_write_json(run_dir / "spec.json", spec_safe)
+        core.atomic_write_json(run_dir / "state.json", st_safe)
+        with mock.patch("lab_orchestrator.core.resolve_binary", return_value=sys.executable), \
+             mock.patch("lab_orchestrator.core._resolve_llm_executable", return_value=[sys.executable, str(fake_agy_py), str(capture_file)]):
+            rc_safe = core.CampaignRunner(run_dir).run()
+        self.assertEqual(rc_safe, 0)
+        captured_argv = core.read_json(capture_file)
+        self.assertIn("--model", captured_argv)
+        self.assertIn("gemini-4-neon-high", captured_argv)
+        p_idx = captured_argv.index("-p")
+        self.assertIn('5" gel & echo PWNED %PATH%', captured_argv[p_idx + 1])
+
+        # 4. Claude model on agy remains strictly blocked on Windows
         spec_bad = self.root / "win_agy_bad.json"
         spec_bad.write_text(json.dumps({
             "campaign_name": "win_agy_bad",
@@ -2327,10 +2429,168 @@ class TestWindowsNative(unittest.TestCase):
         }), encoding="utf-8")
         res_bad = subprocess.run(
             [sys.executable, "-m", "lab_orchestrator", "run", str(spec_bad), "--job-id", "win_agy_bad"],
-            env=env_with_shim, cwd=str(self.root), capture_output=True, text=True, timeout=30,
+            env=env_raw, cwd=str(self.root), capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(res_bad.returncode, 1)
         self.assertIn("Refusing Claude model", res_bad.stderr)
+
+    def test_windows_powershell_exit_code_adjacent_path_bare_cmd_and_unicode_status(self) -> None:
+        # 1. PowerShell preserves exit code 75 from native Python so retry_exit_codes works,
+        #    handles adjacent `{run_dir}/02_scientists/adj.txt` in a folder with spaces + curly apostrophe,
+        #    and logs Unicode `Δ` cleanly when `status` output is piped.
+        tricky_dir = self.root / "dir\u2019s with spaces"
+        tricky_dir.mkdir()
+        flag_file = tricky_dir / "tried_once.flag"
+        retry_py = tricky_dir / "retry75.py"
+        retry_py.write_text(
+            "import pathlib, sys\n"
+            "flag, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+            "if not flag.exists():\n"
+            "    flag.write_text('1', encoding='utf-8')\n"
+            "    sys.exit(75)\n"
+            "print('Delta \u0394 = 0.7477 \u03bcm')\n"
+            "out.write_text('ps_retry_ok\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        # Bare `.cmd` tool in PATH for list-form command (P2 `bare`)
+        tool_dir = self.root / "tool_bin"
+        tool_dir.mkdir()
+        (tool_dir / "mybaretool.cmd").write_text("@echo off\r\necho bare_ok > %1\r\n", encoding="utf-8")
+        env_t = dict(self.env)
+        env_t["PATH"] = f"{tool_dir}{os.pathsep}{env_t.get('PATH', '')}"
+
+        spec_ps = tricky_dir / "ps_adv.json"
+        spec_ps.write_text(json.dumps({
+            "campaign_name": "win_ps_adv",
+            "project_dir": str(tricky_dir),
+            "backoff_schedule": [0.05],
+            "stages": {
+                "02_scientists": [
+                    {
+                        "task_id": "ps_retry",
+                        "backend": "shell",
+                        "shell": "powershell",
+                        "retry_exit_codes": [75],
+                        "command": f"& '{sys.executable}' {{project_dir}}/retry75.py {{project_dir}}/tried_once.flag {{run_dir}}/02_scientists/adj.txt",
+                        "output_file": "02_scientists/adj.txt",
+                    },
+                    {
+                        "task_id": "bare_cmd",
+                        "backend": "shell",
+                        "command": ["mybaretool", "{output_file}"],
+                        "output_file": "02_scientists/bare.txt",
+                    },
+                ],
+            },
+        }), encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, "-m", "lab_orchestrator", "run", str(spec_ps), "--job-id", "win_ps_adv"],
+            env=env_t, cwd=str(tricky_dir), capture_output=True, text=True, timeout=45,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        run_dir = tricky_dir / "_orchestration" / "win_ps_adv"
+        st = core.read_json(run_dir / "state.json")
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(st["tasks"]["ps_retry"]["retries"], 1)
+        self.assertEqual((run_dir / "02_scientists" / "adj.txt").read_text(encoding="utf-8").strip(), "ps_retry_ok")
+        self.assertEqual((run_dir / "02_scientists" / "bare.txt").read_text(encoding="utf-8").strip(), "bare_ok")
+
+        # Pipe-redirected `status` with cp1252-incompatible `Δ` and `μ` must NOT crash with UnicodeEncodeError
+        env_cp = dict(env_t)
+        env_cp.pop("PYTHONUTF8", None)
+        env_cp.pop("PYTHONIOENCODING", None)
+        res_st = subprocess.run(
+            [sys.executable, "-m", "lab_orchestrator", "status", "win_ps_adv"],
+            env=env_cp, cwd=str(tricky_dir), capture_output=True, timeout=30,
+        )
+        self.assertEqual(res_st.returncode, 0, res_st.stderr.decode("utf-8", errors="replace"))
+        self.assertIn("Delta", res_st.stdout.decode("utf-8", errors="replace"))
+
+    def test_windows_locked_heartbeat_early_cancel_and_breakaway_warning(self) -> None:
+        # 1. Transient PermissionError during heartbeat must NOT kill a running worker
+        run_dir = self.root / "_orchestration" / "win_lock_hb"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        spec = core.normalize_spec({
+            "campaign_name": "win_lock_hb",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s1",
+                    "backend": "shell",
+                    "command": [sys.executable, "-c", "import sys, time; time.sleep(0.7); open(sys.argv[1],'w').write('ok')", "{output_file}"],
+                    "output_file": "02_scientists/s1.txt",
+                }],
+            },
+        })
+        state = core.make_initial_state(spec, "win_lock_hb", run_dir, "foreground")
+        core.atomic_write_json(run_dir / "spec.json", spec)
+        core.atomic_write_json(run_dir / "state.json", state)
+        runner = core.CampaignRunner(run_dir)
+        real_update = runner.update_task
+        hb_errors = []
+
+        def flaky_update(tid, **fields):
+            if not fields and len(hb_errors) < 2:
+                hb_errors.append(tid)
+                raise PermissionError("simulated antivirus lock")
+            return real_update(tid, **fields)
+
+        with mock.patch.object(core, "HEARTBEAT_INTERVAL_SEC", 0.2), \
+             mock.patch.object(runner, "update_task", side_effect=flaky_update):
+            rc = runner.run()
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(hb_errors), 1)
+        self.assertEqual(core.read_json(run_dir / "state.json")["status"], "done")
+
+        # 2. Early cancel before runner boots prevents tasks from running
+        run_early = self.root / "_orchestration" / "win_early"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_early / sub).mkdir(parents=True, exist_ok=True)
+        spec_e = core.normalize_spec({
+            "campaign_name": "win_early",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s1",
+                    "backend": "shell",
+                    "command": [sys.executable, "-c", "import sys; open(sys.argv[1],'w').write('ran')", "{output_file}"],
+                    "output_file": "02_scientists/s1.txt",
+                }],
+            },
+        })
+        st_e = core.make_initial_state(spec_e, "win_early", run_early, "windows-detached")
+        core.atomic_write_json(run_early / "spec.json", spec_e)
+        core.atomic_write_json(run_early / "state.json", st_e)
+        core.register_job("win_early", self.root, run_early, "windows-detached", "win_early")
+        # Cancel while orchestrator_pid is still None (before runner enters run())
+        self._run_cli("cancel", "win_early")
+        rc_early = core.CampaignRunner(run_early, resume=False).run()
+        self.assertEqual(rc_early, 130)
+        self.assertFalse((run_early / "02_scientists" / "s1.txt").exists())
+
+        # 3. Breakaway fallback prints warning when CREATE_BREAKAWAY_FROM_JOB is denied
+        real_popen = subprocess.Popen
+        calls = []
+
+        def fake_popen(*a, **kw):
+            calls.append(kw.get("creationflags", 0))
+            if len(calls) == 1 and (kw.get("creationflags", 0) & 0x01000000):
+                raise PermissionError(5, "Access is denied")
+            return real_popen([sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        run_brk = self.root / "_orchestration" / "win_brk"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_brk / sub).mkdir(parents=True, exist_ok=True)
+        st_brk = core.make_initial_state(spec_e, "win_brk", run_brk, "windows-detached")
+        st_brk["status"] = "done"
+        core.atomic_write_json(run_brk / "state.json", st_brk)
+        err_buf = io.StringIO()
+        with mock.patch("lab_orchestrator.core.subprocess.Popen", side_effect=fake_popen), \
+             contextlib.redirect_stderr(err_buf):
+            core.spawn_detached_windows_runner(run_brk, "win_brk", resume=False)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("CREATE_BREAKAWAY_FROM_JOB", err_buf.getvalue())
 
 
 if __name__ == "__main__":

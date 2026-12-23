@@ -84,6 +84,7 @@ def _print_help() -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    core._configure_stdio_utf8()
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] in ("-V", "--version"):
         print(f"lab-orchestrator {__version__}")

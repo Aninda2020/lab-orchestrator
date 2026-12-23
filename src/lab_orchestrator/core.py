@@ -313,7 +313,7 @@ def human_duration(start_ts: Optional[str], end_ts: Optional[str]) -> str:
     return f"{delta // 86400}d{(delta % 86400) // 3600:02d}h"
 
 
-def atomic_write_text(path: Path, content: str) -> None:
+def atomic_write_text(path: Path, content: str, win_retry_sec: float = 5.0) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -325,8 +325,11 @@ def atomic_write_text(path: Path, content: str) -> None:
     except PermissionError:
         if os.name == "nt":
             replaced = False
-            for attempt in range(15):
-                time.sleep(min(0.1, 0.01 * (attempt + 1)))
+            deadline = time.monotonic() + max(0.2, float(win_retry_sec))
+            attempt = 0
+            while time.monotonic() < deadline:
+                attempt += 1
+                time.sleep(min(0.15, 0.02 * attempt))
                 try:
                     os.replace(tmp_name, path)
                     replaced = True
@@ -352,18 +355,42 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
 
 
-def read_json(path: Path) -> Any:
+def _read_text_auto_encoding(path: Path) -> str:
+    """Read a text file handling UTF-8, UTF-8 with BOM, and UTF-16 LE/BE (e.g. Windows PowerShell `>`)."""
     if os.name == "nt":
-        for attempt in range(8):
+        deadline = time.monotonic() + 3.0
+        attempt = 0
+        while True:
             try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    return json.load(fh)
+                raw = path.read_bytes()
+                break
             except PermissionError:
-                if attempt == 7:
+                if time.monotonic() >= deadline:
                     raise
-                time.sleep(min(0.05, 0.01 * (attempt + 1)))
-    with open(path, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+                attempt += 1
+                time.sleep(min(0.1, 0.02 * attempt))
+    else:
+        raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig")
+    return raw.decode("utf-8")
+
+
+def read_json(path: Path) -> Any:
+    return json.loads(_read_text_auto_encoding(path))
+
+
+def _configure_stdio_utf8() -> None:
+    """Ensure stdout/stderr use UTF-8 on Windows redirected pipes so Unicode logs never crash with charmap errors."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 
 def safe_substitute(template: str, variables: Dict[str, str]) -> str:
@@ -503,63 +530,164 @@ def safe_shell_substitute(template: str, variables: Dict[str, str]) -> str:
     return pattern.sub(_repl, template)
 
 
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+_PS_DOUBLE_QUOTES = ('"', "\u201c", "\u201d", "\u201e")
+_PS_TOKEN_SEPS = set(" \t\r\n;|&<>()'\"" + "".join(_PS_SINGLE_QUOTES) + "".join(_PS_DOUBLE_QUOTES))
+
+
+def _ps_escape_single(val: str) -> str:
+    out = val
+    for q in _PS_SINGLE_QUOTES:
+        out = out.replace(q, q + q)
+    return out
+
+
+def _ps_escape_double(val: str) -> str:
+    out = val.replace("`", "``").replace("$", "`$")
+    for q in _PS_DOUBLE_QUOTES:
+        out = out.replace(q, "`" + q)
+    return out
+
+
 def safe_powershell_substitute(template: str, variables: Dict[str, str]) -> str:
-    """Substitute {key} placeholders in a PowerShell command string safely according to quote context."""
+    """Substitute {key} placeholders in a PowerShell command string safely according to quote context.
+
+    Handles adjacent unquoted path tokens (e.g. `{run_dir}/x.json` -> `'C:/a b/x.json'`),
+    comments (`#` and `<# ... #>`), and Unicode smart quotes treated as delimiters by PowerShell.
+    """
     if not variables:
         return template
     pattern = re.compile("|".join(re.escape("{" + k + "}") for k in variables))
-
-    def _ps_quote_state_at(pos: int) -> str:
-        state = "none"
-        i = 0
-        while i < pos:
-            ch = template[i]
-            if state == "single":
-                if ch == "'":
-                    if i + 1 < pos and template[i + 1] == "'":
+    out: List[str] = []
+    n = len(template)
+    i = 0
+    while i < n:
+        ch = template[i]
+        # Block comment <# ... #>
+        if ch == "<" and i + 1 < n and template[i + 1] == "#":
+            end_blk = template.find("#>", i + 2)
+            if end_blk == -1:
+                out.append(template[i:])
+                break
+            out.append(template[i : end_blk + 2])
+            i = end_blk + 2
+            continue
+        # Line comment # ...
+        if ch == "#" and (i == 0 or template[i - 1] in (" ", "\t", "\n", "\r", ";")):
+            nl = template.find("\n", i)
+            if nl == -1:
+                out.append(template[i:])
+                break
+            out.append(template[i : nl + 1])
+            i = nl + 1
+            continue
+        # Single-quoted string (including Unicode smart single quotes)
+        if ch in _PS_SINGLE_QUOTES:
+            start = i
+            i += 1
+            while i < n:
+                if template[i] in _PS_SINGLE_QUOTES:
+                    if i + 1 < n and template[i + 1] == template[i]:
                         i += 2
                         continue
-                    state = "none"
+                    i += 1
+                    break
                 i += 1
-                continue
-            if state == "double":
-                if ch == "`":
+            inner = template[start + 1 : i - 1] if i > start + 1 and template[i - 1] in _PS_SINGLE_QUOTES else template[start + 1 : i]
+            closing = template[i - 1] if i > start + 1 and template[i - 1] in _PS_SINGLE_QUOTES else ""
+            sub_inner = pattern.sub(lambda m: _ps_escape_single(variables[m.group(0)[1:-1]]), inner)
+            out.append(template[start] + sub_inner + closing)
+            continue
+        # Double-quoted string (including Unicode smart double quotes)
+        if ch in _PS_DOUBLE_QUOTES:
+            start = i
+            i += 1
+            while i < n:
+                if template[i] == "`" and i + 1 < n:
                     i += 2
                     continue
-                if ch == '"':
-                    state = "none"
+                if template[i] in _PS_DOUBLE_QUOTES:
+                    i += 1
+                    break
                 i += 1
-                continue
-            if ch == "<" and i + 1 < pos and template[i + 1] == "#":
-                end_blk = template.find("#>", i + 2)
-                if end_blk == -1 or end_blk + 2 >= pos:
-                    return "none"
-                i = end_blk + 2
-                continue
-            if ch == "#" and (i == 0 or template[i - 1] in (" ", "\t", "\n", ";")):
-                nl = template.find("\n", i)
-                if nl == -1 or nl >= pos:
-                    return "none"
-                i = nl + 1
-                continue
-            if ch == "'":
-                state = "single"
-            elif ch == '"':
-                state = "double"
+            inner = template[start + 1 : i - 1] if i > start + 1 and template[i - 1] in _PS_DOUBLE_QUOTES else template[start + 1 : i]
+            closing = template[i - 1] if i > start + 1 and template[i - 1] in _PS_DOUBLE_QUOTES else ""
+            sub_inner = pattern.sub(lambda m: _ps_escape_double(variables[m.group(0)[1:-1]]), inner)
+            out.append(template[start] + sub_inner + closing)
+            continue
+        # Whitespace or PowerShell operator separator
+        if ch in _PS_TOKEN_SEPS:
+            out.append(ch)
             i += 1
-        return state
+            continue
+        # Unquoted argument token: capture entire contiguous token so `{run_dir}/x.json` stays one argument
+        start = i
+        while i < n and template[i] not in _PS_TOKEN_SEPS:
+            i += 1
+        tok = template[start:i]
+        if pattern.search(tok):
+            sub_tok = pattern.sub(lambda m: variables[m.group(0)[1:-1]], tok)
+            out.append("'" + _ps_escape_single(sub_tok) + "'")
+        else:
+            out.append(tok)
+    return "".join(out)
 
-    def _repl(match: re.Match) -> str:
-        token = match.group(0)
-        val = variables[token[1:-1]]
-        state = _ps_quote_state_at(match.start())
-        if state == "single":
-            return val.replace("'", "''")
-        if state == "double":
-            return val.replace("`", "``").replace('"', '`"').replace("$", "`$")
-        return "'" + val.replace("'", "''") + "'"
 
-    return pattern.sub(_repl, template)
+def _resolve_windows_cmd_shim(exe_path: str) -> Optional[List[str]]:
+    """Unwrap a Windows .cmd/.bat launcher into a direct .exe argv (avoiding cmd.exe argument injection).
+
+    Supports sibling `.exe` binaries and standard npm-generated Node.js `.cmd` shims referencing
+    `%dp0%\\...(.js|.mjs|.cjs)`. Returns None if the launcher cannot be safely unwrapped.
+    """
+    p = Path(exe_path)
+    if p.suffix.lower() not in (".cmd", ".bat"):
+        return [exe_path]
+    sibling_exe = p.with_suffix(".exe")
+    if sibling_exe.is_file():
+        return [str(sibling_exe)]
+    try:
+        if not p.is_file() or p.stat().st_size > 65536:
+            return None
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = re.search(
+        r'"%(?:~?dp0)%[\\/]([^"\r\n]+?\.(?:js|mjs|cjs))"',
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return None
+    rel = m.group(1).replace("\\", os.sep).replace("/", os.sep)
+    parent_resolved = p.parent.resolve()
+    try:
+        script_path = (parent_resolved / rel).resolve()
+        script_path.relative_to(parent_resolved)
+    except (OSError, ValueError):
+        return None
+    if not script_path.is_file():
+        return None
+    local_node = parent_resolved / "node.exe"
+    if local_node.is_file():
+        return [str(local_node), str(script_path)]
+    node_which = shutil.which("node.exe") or shutil.which("node")
+    if node_which and Path(node_which).suffix.lower() == ".exe" and Path(node_which).is_file():
+        return [node_which, str(script_path)]
+    return None
+
+
+def _resolve_llm_executable(name: str, exe_path: str) -> List[str]:
+    """Return a safe argv prefix for `agy` or `claude`, rejecting raw Windows .cmd/.bat shims."""
+    if os.name == "nt" and Path(exe_path).suffix.lower() in (".cmd", ".bat"):
+        unwrapped = _resolve_windows_cmd_shim(exe_path)
+        if unwrapped is not None:
+            return unwrapped
+        raise RuntimeError(
+            f"Refusing to run `{name}` through Windows batch launcher '{exe_path}' because cmd.exe "
+            "parses metacharacters (`&`, `\"`, `%VAR%`) inside prompts. Install a native `.exe` binary "
+            "or a standard npm Node.js shim (with `node.exe` available on PATH)."
+        )
+    return [exe_path]
 
 
 def _find_native_windows_bash() -> Optional[str]:
@@ -1819,6 +1947,13 @@ class CampaignRunner:
             self.state["heartbeat_at"] = now
             atomic_write_json(self.state_path, self.state)
 
+    def _heartbeat_task(self, task_id: str) -> None:
+        """Best-effort heartbeat update that tolerates transient Windows file locks without killing a worker."""
+        try:
+            self.update_task(task_id)
+        except PermissionError as exc:
+            self.log(f"[{task_id}] WARNING: transient state.json lock during heartbeat ({exc}); continuing.")
+
     def _handle_signal(self, signum: int, _frame: Any) -> None:
         # Lock-free, signal-safe: never acquire self.lock or do file I/O here.
         self.stop_event.set()
@@ -1897,7 +2032,7 @@ class CampaignRunner:
                 return False
             now_m = time.monotonic()
             if now_m - last_hb >= HEARTBEAT_INTERVAL_SEC or now_m >= deadline:
-                self.update_task(task_id)
+                self._heartbeat_task(task_id)
                 last_hb = now_m
         return not self._is_cancelling()
 
@@ -2116,10 +2251,11 @@ class CampaignRunner:
                     if self._is_cancelling():
                         self.stop_event.set()
                         if os.name == "nt":
+                            # Stop direct tree first (catches any child spawned before Job assignment),
+                            # then TerminateJobObject (catches all in-job descendants including orphans).
+                            _win_terminate_tree(proc.pid)
                             if win_job is not None and win_job_assigned:
                                 win_job.terminate(1)
-                            else:
-                                _win_terminate_tree(proc.pid)
                             kill_deadline = time.monotonic() + 2.0
                             while time.monotonic() < kill_deadline and proc.poll() is None:
                                 time.sleep(0.1)
@@ -2157,7 +2293,7 @@ class CampaignRunner:
                     time.sleep(poll_sleep)
                     now_m = time.monotonic()
                     if now_m - last_hb >= hb_interval:
-                        self.update_task(task_id)
+                        self._heartbeat_task(task_id)
                         last_hb = now_m
 
                 rc = proc.wait()
@@ -2227,8 +2363,9 @@ class CampaignRunner:
             exe = resolve_binary("agy", _default_cli_paths("agy"))
             if not exe:
                 raise RuntimeError("`agy` binary not found in PATH or ~/.local/bin.")
+            exe_prefix = _resolve_llm_executable("agy", exe)
             resolved_model = resolve_agy_model(stage, task, self.spec)
-            cmd = [exe, "-p", cli_prompt, "--output-format", output_format, "--print-timeout", "0"]
+            cmd = [*exe_prefix, "-p", cli_prompt, "--output-format", output_format, "--print-timeout", "0"]
             cmd += ["--model", resolved_model]
             if task.get("effort"):
                 cmd += ["--effort", str(task["effort"])]
@@ -2246,7 +2383,8 @@ class CampaignRunner:
             exe = resolve_binary("claude", _default_cli_paths("claude"))
             if not exe:
                 raise RuntimeError("`claude` CLI binary not found in PATH or ~/.local/bin.")
-            cmd = [exe, "-p", cli_prompt, "--output-format", output_format]
+            exe_prefix = _resolve_llm_executable("claude", exe)
+            cmd = [*exe_prefix, "-p", cli_prompt, "--output-format", output_format]
             if task.get("model"):
                 cmd += ["--model", str(task["model"])]
             if task.get("permission_mode"):
@@ -2368,6 +2506,17 @@ class CampaignRunner:
             raise ValueError(f"Shell task '{task_id}' requires a 'command' field.")
         if isinstance(raw_cmd, list):
             cmd = [safe_substitute(str(c), base_vars) for c in raw_cmd]
+            if os.name == "nt" and cmd and not Path(cmd[0]).is_file():
+                which_hit = shutil.which(cmd[0])
+                if which_hit:
+                    if Path(which_hit).suffix.lower() in (".cmd", ".bat"):
+                        unwrapped = _resolve_windows_cmd_shim(which_hit)
+                        if unwrapped is not None:
+                            cmd = [*unwrapped, *cmd[1:]]
+                        else:
+                            cmd[0] = which_hit
+                    else:
+                        cmd[0] = which_hit
         elif os.name == "nt":
             shell_pref = str(task.get("shell") or "auto").lower().strip()
             resolved_sh = _resolve_windows_shell(shell_pref)
@@ -2380,7 +2529,15 @@ class CampaignRunner:
             if sh_kind == "bash":
                 cmd = [sh_exe, "-lc", safe_shell_substitute(str(raw_cmd), base_vars)]
             else:
-                cmd = [sh_exe, "-NoProfile", "-NonInteractive", "-Command", safe_powershell_substitute(str(raw_cmd), base_vars)]
+                ps_body = safe_powershell_substitute(str(raw_cmd), base_vars)
+                ps_wrapped = (
+                    "$global:LASTEXITCODE = 0\n"
+                    f"{ps_body}\n"
+                    "$__lo_ok = $?\n"
+                    "if (-not $__lo_ok) { if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }\n"
+                    "exit 0"
+                )
+                cmd = [sh_exe, "-NoProfile", "-NonInteractive", "-Command", ps_wrapped]
         else:
             cmd = ["bash", "-lc", safe_shell_substitute(str(raw_cmd), base_vars)]
 
@@ -3313,6 +3470,16 @@ class CampaignRunner:
             signal.signal(signal.SIGHUP, self._handle_signal)
         self._quota_paused = False
 
+        # Honour an early cancel issued while this runner was still booting
+        if (not self.resume and self.state.get("status") == "cancelled") or self._is_cancelling():
+            with self.lock:
+                self.state["status"] = "cancelled"
+                self.state["orchestrator_pid"] = None
+                self.state["orchestrator_pid_starttime"] = None
+            self.save_state()
+            self.log("Campaign cancelled before startup; exiting cleanly.")
+            return 130
+
         with self.lock:
             self.state["orchestrator_pid"] = os.getpid()
             self.state["orchestrator_pid_starttime"] = _get_pid_starttime(os.getpid())
@@ -3322,6 +3489,12 @@ class CampaignRunner:
             self.state.setdefault("iteration_history", [])
             self.state.setdefault("latest_qc_feedback", None)
         self.save_state()
+        launcher_pid_file = self.run_dir / ".launcher_pid.json"
+        if launcher_pid_file.exists():
+            try:
+                launcher_pid_file.unlink()
+            except OSError:
+                pass
         self._apply_pending_round_cleanup()
         self.log(f"=== Campaign '{self.spec['campaign_name']}' ({self.state['job_id']}) {'RESUMED' if self.resume else 'STARTED'} (PID={os.getpid()}) ===")
 
@@ -3547,17 +3720,45 @@ def spawn_detached_windows_runner(run_dir: Path, job_id: str, resume: bool = Fal
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     )
+    breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
     with open(boot_log, "a", encoding="utf-8") as boot_fh:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(run_dir),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=boot_fh,
-            stderr=boot_fh,
-            creationflags=flags,
-            close_fds=True,
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(run_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=boot_fh,
+                stderr=boot_fh,
+                creationflags=flags | breakaway_flag,
+                close_fds=True,
+            )
+        except OSError:
+            print(
+                f"WARNING: Current Windows job restricted CREATE_BREAKAWAY_FROM_JOB for '{job_id}'. "
+                "Closing this terminal or SSH session may stop the background runner "
+                f"(use `lab-orchestrator resume {job_id}` to continue).",
+                file=sys.stderr,
+            )
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(run_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=boot_fh,
+                stderr=boot_fh,
+                creationflags=flags,
+                close_fds=True,
+            )
+
+    # Record launcher PID out-of-band so an immediate `cancel` before startup finishes can stop it
+    try:
+        atomic_write_json(
+            run_dir / ".launcher_pid.json",
+            {"pid": proc.pid, "pid_starttime": _get_pid_starttime(proc.pid)},
         )
+    except Exception:
+        pass
 
     state_path = run_dir / "state.json"
     deadline = time.monotonic() + 5.0
@@ -3850,10 +4051,19 @@ def run_preflight(
     # 6. agy CLI (+ login status in doctor)
     agy_bin = resolve_binary("agy", _default_cli_paths("agy"))
     if agy_bin:
-        _add("agy_cli", "ok", agy_bin)
-        if check_agy_auth:
+        agy_prefix: Optional[List[str]] = None
+        try:
+            agy_prefix = _resolve_llm_executable("agy", agy_bin)
+            _add("agy_cli", "ok", agy_bin)
+        except RuntimeError as exc:
+            if uses_agy:
+                _add("agy_cli", "fail", str(exc), blocking=True)
+                manual_actions.append("Install a native `.exe` `agy` launcher (or standard npm shim with `node.exe`).")
+            else:
+                _add("agy_cli", "warn", str(exc))
+        if agy_prefix and check_agy_auth:
             try:
-                ap = subprocess.run([agy_bin, "login", "--status"], capture_output=True, text=True, timeout=10)
+                ap = subprocess.run([*agy_prefix, "login", "--status"], capture_output=True, text=True, timeout=10)
                 msg = (ap.stdout or ap.stderr or "").strip().splitlines()
                 summary_line = msg[0] if msg else f"exit {ap.returncode}"
                 if ap.returncode == 0:
@@ -3874,7 +4084,15 @@ def run_preflight(
     # 7. claude CLI
     claude_bin = resolve_binary("claude", _default_cli_paths("claude"))
     if claude_bin:
-        _add("claude_cli", "ok", claude_bin)
+        try:
+            _resolve_llm_executable("claude", claude_bin)
+            _add("claude_cli", "ok", claude_bin)
+        except RuntimeError as exc:
+            if uses_claude:
+                _add("claude_cli", "fail", str(exc), blocking=True)
+                manual_actions.append("Install a native `.exe` `claude` launcher (or standard npm shim with `node.exe`).")
+            else:
+                _add("claude_cli", "warn", str(exc))
     elif uses_claude:
         _add("claude_cli", "fail", "`claude` CLI not found in PATH or ~/.local/bin (required by campaign)", blocking=True)
         manual_actions.append("Install Claude Code CLI (`claude`) and sign in.")
@@ -4352,7 +4570,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     _sync_spec_tasks_to_state(spec, state, run_dir)
     session_name = state["tmux_session"]
     use_foreground = bool(getattr(args, "foreground", False)) or (session_name == "foreground")
-    use_win_bg = (not use_foreground) and (os.name == "nt" or session_name == "windows-detached")
+    use_win_bg = (not use_foreground) and (os.name == "nt")
     if getattr(args, "accept_qc", None) is not None:
         if not args.accept_qc.strip() or state.get("status") != "qc_blocked":
             print(
@@ -4462,6 +4680,17 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 "windows-detached",
                 state.get("campaign_name", args.job_id),
             )
+    elif session_name == "windows-detached":
+        # Campaign originally created on native Windows, now resumed in detached mode on POSIX/WSL2
+        session_name = f"lab_{args.job_id}"
+        state["tmux_session"] = session_name
+        register_job(
+            args.job_id,
+            Path(state["project_dir"]),
+            run_dir,
+            session_name,
+            state.get("campaign_name", args.job_id),
+        )
     state["status"] = "pending"
     state["orchestrator_pid"] = None
     state["orchestrator_pid_starttime"] = None
@@ -4562,6 +4791,15 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     orch_pid = state.get("orchestrator_pid")
     orch_start = state.get("orchestrator_pid_starttime")
     orch_boot = state.get("orchestrator_boot_id")
+    launcher_pid_file = run_dir / ".launcher_pid.json"
+    if not orch_pid and launcher_pid_file.exists():
+        try:
+            lp = read_json(launcher_pid_file)
+            if isinstance(lp, dict) and lp.get("pid"):
+                orch_pid = lp.get("pid")
+                orch_start = lp.get("pid_starttime")
+        except Exception:
+            pass
     runner_alive = _is_verified_pid_alive(orch_pid, orch_start, orch_boot) if (is_fg or is_win_bg) else tmux_alive
 
     if state.get("status") == "done" and not runner_alive:
@@ -4655,11 +4893,12 @@ def cmd_cancel(args: argparse.Namespace) -> int:
                 t["ended_at"] = now
         atomic_write_json(run_dir / "state.json", state)
     finally:
-        if cancel_flag.exists():
-            try:
-                cancel_flag.unlink()
-            except OSError:
-                pass
+        for flag_f in (cancel_flag, launcher_pid_file):
+            if flag_f.exists():
+                try:
+                    flag_f.unlink()
+                except OSError:
+                    pass
 
     if is_fg:
         print(f"Cancelled campaign '{args.job_id}' (foreground process terminated; state marked cancelled).")
@@ -4786,6 +5025,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    _configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

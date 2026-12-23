@@ -68,8 +68,8 @@
 | Linux with `tmux` | Supported, and tested from start to finish |
 | macOS (with or without `tmux`) | Should work, but a full campaign is not tested on a Mac yet. Use `submit` with `tmux`, or `run` in the foreground without it |
 | Linux containers / SLURM / CI without `tmux` | Supported via `lab-orchestrator run` and `resume --foreground` |
-| Windows with WSL2 | Supported like Linux (install and sign in to `agy` and `claude` inside WSL) |
-| Native Windows (without WSL2) | Supported via native Win32 Job Objects, `GetProcessTimes` PID verification, `msvcrt` locking, detached background `submit` (`windows-detached`), foreground `run`, and Git Bash / PowerShell fallback |
+| Windows with WSL2 | Expected to work like Linux (install and sign in to `agy` and `claude` inside WSL), not yet tested end-to-end |
+| Native Windows (without WSL2) | Supported for `submit`, `run`, `doctor`, `status`, `resume`, `collect`, and `cancel` using Win32 Job Objects, `GetProcessTimes`, `msvcrt` locking, detached `submit` (`windows-detached`), and PowerShell / Git Bash. Tested by the automated Windows suite; a full AI campaign on Windows is not tested yet |
 
 A computer that goes to sleep pauses the campaign, so turn off automatic sleep for long runs.
 
@@ -121,7 +121,7 @@ pip install -e .
 
 ## Quickstart
 
-This example needs only `tmux`, with no AI tools or accounts. It runs one computation, waits for you to audit it, and then writes a report.
+This example needs no AI tools or accounts (only `tmux` for `submit` on Linux/macOS, or use `run` on any OS, or `submit` directly on native Windows). It runs one computation, waits for you to audit it, and then writes a report.
 
 1. Save this as `campaign.json`:
 
@@ -259,9 +259,9 @@ flowchart TD
   <img src="docs/assets/resume.png" alt="Submit starts the campaign in tmux. After you disconnect, tasks keep running. If the computer reboots, progress is on disk. One resume command continues and skips finished tasks. Collect shows the checked results. When it waits, status tells you why: qc_blocked, quota_paused, or awaiting_external." width="100%">
 </p>
 
-With `submit`, the campaign runs inside `tmux` on Linux/macOS (or as a detached background process on native Windows), so closing your terminal does not stop it. A reboot does. Afterwards, run `lab-orchestrator resume <job_id>`. Finished tasks are skipped, and interrupted ones start again.
+With `submit`, the campaign runs inside `tmux` on Linux/macOS (or as a detached background process on native Windows using `CREATE_BREAKAWAY_FROM_JOB`, with a warning if the terminal's job policy prevents breakaway), so closing your terminal normally does not stop it. A reboot does. Afterwards, run `lab-orchestrator resume <job_id>`. Finished tasks are skipped, and interrupted ones start again.
 
-With `run`, the campaign lives in your terminal. Closing the terminal stops it cleanly, and `resume` continues it. To keep it going without `tmux`, start it with `nohup`.
+With `run`, the campaign lives in your terminal. Closing the terminal stops it cleanly, and `resume` continues it. On Linux/macOS, to keep `run` going without `tmux`, start it with `nohup`; on native Windows, use `submit`.
 
 ### Backends
 
