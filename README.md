@@ -287,6 +287,8 @@ logs/              One log per task, plus _orchestrator.log
 
 Prompts, commands, and paths can use placeholders such as `{project_dir}`, `{run_dir}`, `{scientists_dir}`, `{qc_dir}`, `{final_dir}`, and `{output_file}`. In a revision round, `{iteration}` is the round number and `{qc_feedback_file}` is the path of the latest QC feedback. In `shell` commands they are quoted for you.
 
+In PowerShell commands on Windows, a placeholder inside `'...'` or `"..."` is inserted with the right escaping, and an unquoted placeholder is quoted together with the rest of its word, so `$out={output_file}`, `--out={output_file}`, `-Path:{output_file}`, `{run_dir}/x.json`, `{output_file}.bak`, `{run_dir}/a.txt,{run_dir}/b.txt`, and `{ Copy-Item $_ {output_file} }` all work as written. `${name}` keeps its PowerShell meaning (a braced variable), and placeholders in comments are left as they are. PowerShell commands return the exit code of the last native program, so `retry_exit_codes` works the same way as with `bash`.
+
 ### Campaign settings
 
 | Setting | Default | What it does |

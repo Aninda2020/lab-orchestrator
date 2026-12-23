@@ -221,6 +221,10 @@ def _unwrap_qc_json(data: Any) -> Any:
 
 DEFAULT_BACKOFF_SCHEDULE = [30, 60, 300, 900, 1800]  # 30s -> 1m -> 5m -> 15m -> 30m cap
 HEARTBEAT_INTERVAL_SEC = 15
+# Windows: how long a status-changing state.json write waits for a transient lock (antivirus, OneDrive, indexers)
+STATE_SAVE_WIN_RETRY_SEC = 300.0
+# Windows: heartbeats are best-effort and must not stall the worker loop
+HEARTBEAT_WIN_RETRY_SEC = 2.0
 DEFAULT_EXTERNAL_POLL_SEC = 30
 
 # Patterns indicating transient API/network/quota failures eligible for unlimited retry
@@ -351,8 +355,8 @@ def atomic_write_text(path: Path, content: str, win_retry_sec: float = 5.0) -> N
         raise
 
 
-def atomic_write_json(path: Path, payload: Any) -> None:
-    atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
+def atomic_write_json(path: Path, payload: Any, win_retry_sec: float = 5.0) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n", win_retry_sec=win_retry_sec)
 
 
 def _read_text_auto_encoding(path: Path) -> str:
@@ -532,7 +536,10 @@ def safe_shell_substitute(template: str, variables: Dict[str, str]) -> str:
 
 _PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
 _PS_DOUBLE_QUOTES = ('"', "\u201c", "\u201d", "\u201e")
-_PS_TOKEN_SEPS = set(" \t\r\n;|&<>()'\"" + "".join(_PS_SINGLE_QUOTES) + "".join(_PS_DOUBLE_QUOTES))
+# Characters that end an unquoted PowerShell word (argument or expression token)
+_PS_WORD_SEPS = set(" \t\r\n;|&<>(),{}") | set(_PS_SINGLE_QUOTES) | set(_PS_DOUBLE_QUOTES)
+# Characters after which `#` starts a line comment
+_PS_COMMENT_PRECEDERS = set(" \t\r\n;(){|&,")
 
 
 def _ps_escape_single(val: str) -> str:
@@ -550,94 +557,279 @@ def _ps_escape_double(val: str) -> str:
 
 
 def safe_powershell_substitute(template: str, variables: Dict[str, str]) -> str:
-    """Substitute {key} placeholders in a PowerShell command string safely according to quote context.
+    """Substitute {key} placeholders in a PowerShell command string safely according to parse context.
 
-    Handles adjacent unquoted path tokens (e.g. `{run_dir}/x.json` -> `'C:/a b/x.json'`),
-    comments (`#` and `<# ... #>`), and Unicode smart quotes treated as delimiters by PowerShell.
+    - Inside '...' or @'...'@ strings, values are inserted literally (smart quotes doubled where needed).
+    - Inside "..." or @"..."@ strings, values are escaped so `$`, backticks, and quotes stay literal.
+      Placeholders inside `$( ... )` sub-expressions are treated as code.
+    - In an unquoted word, any text before the first placeholder stays bare and the remainder of the
+      word is quoted as one string, so `$out={output_file}`, `--out={output_file}`, `-Path:{output_file}`,
+      `{run_dir}/x.json`, and `{output_file}.bak` each remain a single correct token. Words end at
+      whitespace and at `; | & < > ( ) , { }` and quotes, so arrays and script blocks are preserved.
+    - `${name}` is a PowerShell braced variable, not a placeholder. Comments are left untouched.
     """
     if not variables:
         return template
-    pattern = re.compile("|".join(re.escape("{" + k + "}") for k in variables))
-    out: List[str] = []
     n = len(template)
-    i = 0
-    while i < n:
-        ch = template[i]
-        # Block comment <# ... #>
-        if ch == "<" and i + 1 < n and template[i + 1] == "#":
-            end_blk = template.find("#>", i + 2)
-            if end_blk == -1:
-                out.append(template[i:])
-                break
-            out.append(template[i : end_blk + 2])
-            i = end_blk + 2
-            continue
-        # Line comment # ...
-        if ch == "#" and (i == 0 or template[i - 1] in (" ", "\t", "\n", "\r", ";")):
-            nl = template.find("\n", i)
-            if nl == -1:
-                out.append(template[i:])
-                break
-            out.append(template[i : nl + 1])
-            i = nl + 1
-            continue
-        # Single-quoted string (including Unicode smart single quotes)
-        if ch in _PS_SINGLE_QUOTES:
-            start = i
-            i += 1
-            while i < n:
-                if template[i] in _PS_SINGLE_QUOTES:
-                    if i + 1 < n and template[i + 1] == template[i]:
-                        i += 2
-                        continue
-                    i += 1
-                    break
-                i += 1
-            inner = template[start + 1 : i - 1] if i > start + 1 and template[i - 1] in _PS_SINGLE_QUOTES else template[start + 1 : i]
-            closing = template[i - 1] if i > start + 1 and template[i - 1] in _PS_SINGLE_QUOTES else ""
-            sub_inner = pattern.sub(lambda m: _ps_escape_single(variables[m.group(0)[1:-1]]), inner)
-            out.append(template[start] + sub_inner + closing)
-            continue
-        # Double-quoted string (including Unicode smart double quotes)
-        if ch in _PS_DOUBLE_QUOTES:
-            start = i
-            i += 1
-            while i < n:
-                if template[i] == "`" and i + 1 < n:
-                    i += 2
+
+    def ph_at(i: int) -> Optional[Tuple[str, int]]:
+        if template[i] != "{" or (i > 0 and template[i - 1] == "$"):
+            return None
+        j = template.find("}", i + 1)
+        if j == -1:
+            return None
+        key = template[i + 1 : j]
+        if key in variables:
+            return key, j + 1
+        return None
+
+    def braced_var_end(i: int) -> int:
+        # template[i] == "$" and template[i + 1] == "{"; return index just past the closing brace
+        j = i + 2
+        while j < n:
+            if template[j] == "`" and j + 1 < n:
+                j += 2
+                continue
+            if template[j] == "}":
+                return j + 1
+            j += 1
+        return n
+
+    def at_line_start(i: int) -> bool:
+        return i == 0 or template[i - 1] == "\n"
+
+    def parse_here(i: int) -> Tuple[str, int]:
+        # template[i] == "@" followed by a quote char, optional spaces/tabs, then a newline
+        q = template[i + 1]
+        expandable = q in _PS_DOUBLE_QUOTES
+        nl = template.find("\n", i)
+        out = [template[i : nl + 1]]
+        j = nl + 1
+        while j < n:
+            if at_line_start(j) and j + 1 < n and template[j] in (_PS_DOUBLE_QUOTES if expandable else _PS_SINGLE_QUOTES) and template[j + 1] == "@":
+                out.append(template[j : j + 2])
+                return "".join(out), j + 2
+            ch = template[j]
+            if expandable:
+                if ch == "`" and j + 1 < n:
+                    out.append(template[j : j + 2])
+                    j += 2
                     continue
-                if template[i] in _PS_DOUBLE_QUOTES:
-                    i += 1
-                    break
-                i += 1
-            inner = template[start + 1 : i - 1] if i > start + 1 and template[i - 1] in _PS_DOUBLE_QUOTES else template[start + 1 : i]
-            closing = template[i - 1] if i > start + 1 and template[i - 1] in _PS_DOUBLE_QUOTES else ""
-            sub_inner = pattern.sub(lambda m: _ps_escape_double(variables[m.group(0)[1:-1]]), inner)
-            out.append(template[start] + sub_inner + closing)
-            continue
-        # Whitespace or PowerShell operator separator
-        if ch in _PS_TOKEN_SEPS:
+                if ch == "$" and j + 1 < n and template[j + 1] == "(":
+                    inner, k = parse_code(j + 2, True)
+                    out.append("$(" + inner + (")" if k < n else ""))
+                    j = k + 1
+                    continue
+                if ch == "$" and j + 1 < n and template[j + 1] == "{":
+                    k = braced_var_end(j)
+                    out.append(template[j:k])
+                    j = k
+                    continue
+            ph = ph_at(j)
+            if ph:
+                val = variables[ph[0]]
+                out.append(_ps_escape_double(val) if expandable else val)
+                j = ph[1]
+                continue
             out.append(ch)
-            i += 1
-            continue
-        # Unquoted argument token: capture entire contiguous token so `{run_dir}/x.json` stays one argument
-        start = i
-        while i < n and template[i] not in _PS_TOKEN_SEPS:
-            i += 1
-        tok = template[start:i]
-        if pattern.search(tok):
-            sub_tok = pattern.sub(lambda m: variables[m.group(0)[1:-1]], tok)
-            out.append("'" + _ps_escape_single(sub_tok) + "'")
-        else:
-            out.append(tok)
-    return "".join(out)
+            j += 1
+        return "".join(out), n
+
+    def parse_sq(i: int) -> Tuple[str, int]:
+        out = [template[i]]
+        j = i + 1
+        while j < n:
+            ch = template[j]
+            if ch in _PS_SINGLE_QUOTES:
+                if j + 1 < n and template[j + 1] in _PS_SINGLE_QUOTES:
+                    out.append(template[j : j + 2])
+                    j += 2
+                    continue
+                out.append(ch)
+                return "".join(out), j + 1
+            ph = ph_at(j)
+            if ph:
+                out.append(_ps_escape_single(variables[ph[0]]))
+                j = ph[1]
+                continue
+            out.append(ch)
+            j += 1
+        return "".join(out), n
+
+    def parse_dq(i: int) -> Tuple[str, int]:
+        out = [template[i]]
+        j = i + 1
+        while j < n:
+            ch = template[j]
+            if ch == "`" and j + 1 < n:
+                out.append(template[j : j + 2])
+                j += 2
+                continue
+            if ch in _PS_DOUBLE_QUOTES:
+                if j + 1 < n and template[j + 1] in _PS_DOUBLE_QUOTES:
+                    out.append(template[j : j + 2])
+                    j += 2
+                    continue
+                out.append(ch)
+                return "".join(out), j + 1
+            if ch == "$" and j + 1 < n and template[j + 1] == "(":
+                inner, k = parse_code(j + 2, True)
+                out.append("$(" + inner + (")" if k < n else ""))
+                j = k + 1
+                continue
+            if ch == "$" and j + 1 < n and template[j + 1] == "{":
+                k = braced_var_end(j)
+                out.append(template[j:k])
+                j = k
+                continue
+            ph = ph_at(j)
+            if ph:
+                out.append(_ps_escape_double(variables[ph[0]]))
+                j = ph[1]
+                continue
+            out.append(ch)
+            j += 1
+        return "".join(out), n
+
+    def parse_word(i: int) -> Tuple[str, int]:
+        # Segments: ("lit", text) literal source chars, ("ph", key) placeholder, ("sub", text) $(...) / ${...}
+        segs: List[Tuple[str, str]] = []
+        j = i
+        while j < n:
+            ch = template[j]
+            if ch == "{":
+                ph = ph_at(j)
+                if not ph:
+                    break
+                segs.append(("ph", ph[0]))
+                j = ph[1]
+                continue
+            if ch in _PS_WORD_SEPS:
+                break
+            if ch == "`":
+                if j + 1 < n and template[j + 1] in ("\r", "\n"):
+                    break  # line continuation ends the word
+                segs.append(("lit", template[j : j + 2]))
+                j += 2
+                continue
+            if ch == "$" and j + 1 < n and template[j + 1] == "(":
+                inner, k = parse_code(j + 2, True)
+                segs.append(("sub", "$(" + inner + (")" if k < n else "")))
+                j = k + 1
+                continue
+            if ch == "$" and j + 1 < n and template[j + 1] == "{":
+                k = braced_var_end(j)
+                segs.append(("sub", template[j:k]))
+                j = k
+                continue
+            segs.append(("lit", ch))
+            j += 1
+
+        first_ph = next((idx for idx, s in enumerate(segs) if s[0] == "ph"), None)
+        if first_ph is None:
+            return "".join(s[1] for s in segs), j
+        prefix = "".join(s[1] for s in segs[:first_ph])
+        rest = segs[first_ph:]
+        # Keep a trailing `+` outside the quotes when the word is immediately followed by a string or
+        # sub-expression, so expression-mode concatenation such as {run_dir}+'/x' keeps working.
+        trailing = ""
+        if (
+            j < n
+            and (template[j] in _PS_SINGLE_QUOTES or template[j] in _PS_DOUBLE_QUOTES or template[j] == "(")
+            and rest
+            and rest[-1] == ("lit", "+")
+        ):
+            trailing = "+"
+            rest = rest[:-1]
+        needs_expansion = any(
+            kind == "sub" or (kind == "lit" and ("$" in text or "`" in text)) for kind, text in rest
+        )
+        if needs_expansion:
+            body = "".join(_ps_escape_double(variables[t]) if k == "ph" else t for k, t in rest)
+            return prefix + '"' + body + '"' + trailing, j
+        body = "".join(_ps_escape_single(variables[t] if k == "ph" else t) for k, t in rest)
+        return prefix + "'" + body + "'" + trailing, j
+
+    def parse_code(i: int, until_paren: bool) -> Tuple[str, int]:
+        out: List[str] = []
+        depth = 0
+        j = i
+        while j < n:
+            ch = template[j]
+            if until_paren and ch == ")" and depth == 0:
+                return "".join(out), j
+            # Here-strings @' ... '@ and @" ... "@
+            if ch == "@" and j + 1 < n and (template[j + 1] in _PS_SINGLE_QUOTES or template[j + 1] in _PS_DOUBLE_QUOTES):
+                k = j + 2
+                while k < n and template[k] in (" ", "\t", "\r"):
+                    k += 1
+                if k < n and template[k] == "\n":
+                    seg, j = parse_here(j)
+                    out.append(seg)
+                    continue
+            # Block comment <# ... #>
+            if ch == "<" and j + 1 < n and template[j + 1] == "#":
+                end_blk = template.find("#>", j + 2)
+                if end_blk == -1:
+                    out.append(template[j:])
+                    return "".join(out), n
+                out.append(template[j : end_blk + 2])
+                j = end_blk + 2
+                continue
+            # Line comment # ...
+            if ch == "#" and (j == 0 or template[j - 1] in _PS_COMMENT_PRECEDERS):
+                nl = template.find("\n", j)
+                if nl == -1:
+                    out.append(template[j:])
+                    return "".join(out), n
+                out.append(template[j:nl])
+                j = nl
+                continue
+            if ch in _PS_SINGLE_QUOTES:
+                seg, j = parse_sq(j)
+                out.append(seg)
+                continue
+            if ch in _PS_DOUBLE_QUOTES:
+                seg, j = parse_dq(j)
+                out.append(seg)
+                continue
+            if ch == "(":
+                depth += 1
+                out.append(ch)
+                j += 1
+                continue
+            if ch == ")":
+                depth = max(0, depth - 1)
+                out.append(ch)
+                j += 1
+                continue
+            if ch == "{" and not ph_at(j):
+                out.append(ch)
+                j += 1
+                continue
+            if ch in _PS_WORD_SEPS and ch != "{":
+                out.append(ch)
+                j += 1
+                continue
+            seg, k = parse_word(j)
+            if k == j:  # defensive: never stall
+                out.append(ch)
+                k = j + 1
+            out.append(seg)
+            j = k
+        return "".join(out), n
+
+    result, _ = parse_code(0, False)
+    return result
 
 
 def _resolve_windows_cmd_shim(exe_path: str) -> Optional[List[str]]:
-    """Unwrap a Windows .cmd/.bat launcher into a direct .exe argv (avoiding cmd.exe argument injection).
+    """Unwrap a Windows .cmd/.bat launcher into a direct argv that bypasses cmd.exe argument parsing.
 
-    Supports sibling `.exe` binaries and standard npm-generated Node.js `.cmd` shims referencing
-    `%dp0%\\...(.js|.mjs|.cjs)`. Returns None if the launcher cannot be safely unwrapped.
+    Supports a sibling `.exe`, and standard npm-generated `.cmd` shims whose launch line (the line that
+    forwards `%*`) references `%dp0%\\...` or `%~dp0\\...` targets ending in `.exe`, `.js`, `.mjs`, or `.cjs`.
+    `.exe` targets run directly. Script targets run through `node.exe`. Returns None if the launcher cannot
+    be unwrapped safely.
     """
     p = Path(exe_path)
     if p.suffix.lower() not in (".cmd", ".bat"):
@@ -651,28 +843,38 @@ def _resolve_windows_cmd_shim(exe_path: str) -> Optional[List[str]]:
         text = p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    m = re.search(
-        r'"%(?:~?dp0)%[\\/]([^"\r\n]+?\.(?:js|mjs|cjs))"',
-        text,
+    target_re = re.compile(
+        r'"%(?:dp0%|~dp0)[\\/]([^"\r\n]+?\.(?:exe|js|mjs|cjs))"',
         flags=re.IGNORECASE,
     )
-    if not m:
+    candidates: List[str] = []
+    for line in text.splitlines():
+        if "%*" not in line:
+            continue
+        for m in target_re.finditer(line):
+            rel_raw = m.group(1)
+            if Path(rel_raw.replace("\\", "/")).name.lower() == "node.exe":
+                continue
+            candidates.append(rel_raw)
+    if len(set(candidates)) != 1:
         return None
-    rel = m.group(1).replace("\\", os.sep).replace("/", os.sep)
+    rel = candidates[0].replace("\\", os.sep).replace("/", os.sep)
     parent_resolved = p.parent.resolve()
     try:
-        script_path = (parent_resolved / rel).resolve()
-        script_path.relative_to(parent_resolved)
+        target_path = (parent_resolved / rel).resolve()
+        target_path.relative_to(parent_resolved)
     except (OSError, ValueError):
         return None
-    if not script_path.is_file():
+    if not target_path.is_file():
         return None
+    if target_path.suffix.lower() == ".exe":
+        return [str(target_path)]
     local_node = parent_resolved / "node.exe"
     if local_node.is_file():
-        return [str(local_node), str(script_path)]
+        return [str(local_node), str(target_path)]
     node_which = shutil.which("node.exe") or shutil.which("node")
     if node_which and Path(node_which).suffix.lower() == ".exe" and Path(node_which).is_file():
-        return [node_which, str(script_path)]
+        return [node_which, str(target_path)]
     return None
 
 
@@ -869,6 +1071,81 @@ class _WindowsJobObject:
             except Exception:
                 pass
             self.handle = None
+
+
+_WIN_CREATE_SUSPENDED = 0x00000004
+
+
+def _win_resume_process(proc_handle: int, pid: int) -> bool:
+    """Resume every thread of a process created with CREATE_SUSPENDED.
+
+    Uses ntdll!NtResumeProcess, falling back to a Toolhelp thread walk with ResumeThread.
+    Returns True when the process is running (or has already exited).
+    """
+    if os.name != "nt":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        ntdll = ctypes.WinDLL("ntdll")
+        nt_resume = ntdll.NtResumeProcess
+        nt_resume.argtypes = [wintypes.HANDLE]
+        nt_resume.restype = ctypes.c_long
+        if nt_resume(wintypes.HANDLE(proc_handle)) == 0:
+            return True
+    except Exception:
+        pass
+
+    class _THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", ctypes.c_long),
+            ("tpDeltaPri", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    k32.Thread32First.restype = wintypes.BOOL
+    k32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    k32.Thread32Next.restype = wintypes.BOOL
+    k32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenThread.restype = wintypes.HANDLE
+    k32.ResumeThread.argtypes = [wintypes.HANDLE]
+    k32.ResumeThread.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    TH32CS_SNAPTHREAD = 0x00000004
+    THREAD_SUSPEND_RESUME = 0x0002
+    INVALID_HANDLE = ctypes.c_void_p(-1).value
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+    if not snap or snap == INVALID_HANDLE:
+        return not is_pid_alive(pid)
+    resumed_any = False
+    try:
+        entry = _THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(_THREADENTRY32)
+        ok = k32.Thread32First(snap, ctypes.byref(entry))
+        while ok:
+            if entry.th32OwnerProcessID == pid:
+                th = k32.OpenThread(THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                if th:
+                    try:
+                        if k32.ResumeThread(th) != 0xFFFFFFFF:
+                            resumed_any = True
+                    finally:
+                        k32.CloseHandle(th)
+            ok = k32.Thread32Next(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return resumed_any or not is_pid_alive(pid)
 
 
 def _win_terminate_pid(pid: int, exit_code: int = 1) -> bool:
@@ -1930,12 +2207,20 @@ class CampaignRunner:
                 fh.write(line)
                 fh.flush()
 
+    def _persist_state_locked(self, win_retry_sec: float) -> None:
+        """Write state.json (caller holds self.lock). On Windows, wait up to `win_retry_sec` for transient locks."""
+        atomic_write_text(
+            self.state_path,
+            json.dumps(self.state, indent=2, sort_keys=False) + "\n",
+            win_retry_sec=win_retry_sec,
+        )
+
     def save_state(self) -> None:
         with self.lock:
             now = utc_now_iso()
             self.state["updated_at"] = now
             self.state["heartbeat_at"] = now
-            atomic_write_json(self.state_path, self.state)
+            self._persist_state_locked(STATE_SAVE_WIN_RETRY_SEC)
 
     def update_task(self, task_id: str, **fields: Any) -> None:
         with self.lock:
@@ -1945,12 +2230,21 @@ class CampaignRunner:
             t["heartbeat_at"] = now
             self.state["updated_at"] = now
             self.state["heartbeat_at"] = now
-            atomic_write_json(self.state_path, self.state)
+            self._persist_state_locked(STATE_SAVE_WIN_RETRY_SEC)
 
     def _heartbeat_task(self, task_id: str) -> None:
-        """Best-effort heartbeat update that tolerates transient Windows file locks without killing a worker."""
+        """Best-effort heartbeat that never blocks a worker for long and never kills it on a transient file lock.
+
+        In-memory state stays authoritative, so the next successful write (heartbeat or status change)
+        persists everything that a skipped heartbeat would have written.
+        """
         try:
-            self.update_task(task_id)
+            with self.lock:
+                now = utc_now_iso()
+                self.state["tasks"][task_id]["heartbeat_at"] = now
+                self.state["updated_at"] = now
+                self.state["heartbeat_at"] = now
+                self._persist_state_locked(HEARTBEAT_WIN_RETRY_SEC)
         except PermissionError as exc:
             self.log(f"[{task_id}] WARNING: transient state.json lock during heartbeat ({exc}); continuing.")
 
@@ -2175,9 +2469,11 @@ class CampaignRunner:
                 "bufsize": 1,
             }
             if os.name == "nt":
+                # Start suspended so the worker cannot spawn children before it joins its Job Object
                 popen_kwargs["creationflags"] = (
                     getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                     | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | _WIN_CREATE_SUSPENDED
                 )
             else:
                 popen_kwargs["start_new_session"] = True
@@ -2197,6 +2493,23 @@ class CampaignRunner:
                     if win_job is not None:
                         win_job.close()
                         win_job = None
+                finally:
+                    resumed = False
+                    try:
+                        resumed = _win_resume_process(int(proc._handle), proc.pid)  # type: ignore[attr-defined]
+                    except Exception:
+                        resumed = False
+                    if not resumed:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=10)
+                        except Exception:
+                            pass
+                        if win_job is not None:
+                            win_job.close()
+                        raise RuntimeError(
+                            f"Could not resume suspended worker process for task '{task_id}' (PID {proc.pid})."
+                        )
 
             try:
                 with self.lock:
@@ -4695,7 +5008,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     state["orchestrator_pid"] = None
     state["orchestrator_pid_starttime"] = None
     state["updated_at"] = utc_now_iso()
-    atomic_write_json(run_dir / "state.json", state)
+    atomic_write_json(run_dir / "state.json", state, win_retry_sec=60.0)
 
     if use_foreground:
         print(f"Resuming campaign '{args.job_id}' in foreground mode.")
@@ -4891,7 +5204,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
                 t["boot_id"] = None
                 t["proc_token"] = None
                 t["ended_at"] = now
-        atomic_write_json(run_dir / "state.json", state)
+        atomic_write_json(run_dir / "state.json", state, win_retry_sec=60.0)
     finally:
         for flag_f in (cancel_flag, launcher_pid_file):
             if flag_f.exists():

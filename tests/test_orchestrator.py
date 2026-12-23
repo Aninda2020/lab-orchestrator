@@ -1882,6 +1882,72 @@ class TestV020Features(unittest.TestCase):
             self.assertEqual(loaded["status"], "done")
             self.assertEqual(loaded["val"], "Δ")
 
+        # Test PowerShell parse-context substitution (cross-platform pure function)
+        ps_v = {"output_file": r"C:\a b\o.txt", "run_dir": r"C:\r"}
+        ps_cases = [
+            ("$out={output_file}; tool $out", r"$out='C:\a b\o.txt'; tool $out"),
+            ("Get-Content {run_dir}/a.txt,{run_dir}/b.txt", r"Get-Content 'C:\r/a.txt','C:\r/b.txt'"),
+            ("ls | ForEach-Object {Copy-Item $_ {output_file}}", r"ls | ForEach-Object {Copy-Item $_ 'C:\a b\o.txt'}"),
+            ("tool --out={output_file}", r"tool --out='C:\a b\o.txt'"),
+            ("Set-Content -Path:{output_file} x", r"Set-Content -Path:'C:\a b\o.txt' x"),
+            ("$p = {run_dir}+'/x'", r"$p = 'C:\r'+'/x'"),
+            ("tool {output_file}.bak", r"tool 'C:\a b\o.txt.bak'"),
+            ("tool {run_dir}/$name.txt", r'tool "C:\r/$name.txt"'),
+            ("tool \"$(Join-Path {run_dir} 'sub')\"", "tool \"$(Join-Path 'C:\\r' 'sub')\""),
+            ("tool $(Join-Path {run_dir} sub).txt", r"tool $(Join-Path 'C:\r' sub).txt"),
+            ("tool ${run_dir} \"${run_dir}\"", "tool ${run_dir} \"${run_dir}\""),
+            ("tool {output_file} # keep {run_dir}", r"tool 'C:\a b\o.txt' # keep {run_dir}"),
+            ("@{a={output_file}}", r"@{a='C:\a b\o.txt'}"),
+            ("tool {run_dir}`\n  --x", "tool 'C:\\r'`\n  --x"),
+            ("cat {run_dir}/x.json", r"cat 'C:\r/x.json'"),
+        ]
+        for tmpl, expected in ps_cases:
+            self.assertEqual(core.safe_powershell_substitute(tmpl, ps_v), expected, tmpl)
+        ps_v2 = {"run_dir": "C:\\r$x\u2019y`z"}
+        self.assertEqual(
+            core.safe_powershell_substitute('$s = @"\npath={run_dir}\n"@', ps_v2),
+            '$s = @"\npath=C:\\r`$x`\u2019y``z\n"@'.replace("`\u2019", "\u2019"),
+        )
+        self.assertEqual(
+            core.safe_powershell_substitute("$s = @'\npath={run_dir}\n'@", ps_v2),
+            "$s = @'\npath=C:\\r$x\u2019y`z\n'@",
+        )
+        self.assertEqual(
+            core.safe_powershell_substitute("tool {run_dir}", ps_v2),
+            "tool 'C:\\r$x\u2019\u2019y`z'",
+        )
+
+        # npm `.cmd` launcher unwrapping (cross-platform pure function)
+        shim_root = self.root / "shims"
+        (shim_root / "node_modules" / "cc" / "bin").mkdir(parents=True)
+        (shim_root / "node_modules" / "cc" / "bin" / "claude.exe").write_bytes(b"MZ")
+        exe_shim = shim_root / "claude.cmd"
+        exe_shim.write_text('@ECHO off\r\n"%dp0%\\node_modules\\cc\\bin\\claude.exe"   %*\r\n', encoding="utf-8")
+        res_exe = core._resolve_windows_cmd_shim(str(exe_shim))
+        self.assertEqual([Path(x).resolve() for x in res_exe], [(shim_root / "node_modules" / "cc" / "bin" / "claude.exe").resolve()])
+        tilde_shim = shim_root / "claude2.cmd"
+        tilde_shim.write_text('@ECHO off\r\n"%~dp0\\node_modules\\cc\\bin\\claude.exe" %*\r\n', encoding="utf-8")
+        self.assertIsNotNone(core._resolve_windows_cmd_shim(str(tilde_shim)))
+        # Standard npm node template: IF EXIST "%dp0%\node.exe" must not be mistaken for the target
+        (shim_root / "node_modules" / "cc" / "cli.js").write_text("", encoding="utf-8")
+        (shim_root / "node.exe").write_bytes(b"MZ")
+        node_shim = shim_root / "agy.cmd"
+        node_shim.write_text(
+            '@ECHO off\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n)\r\n'
+            'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\cc\\cli.js" %*\r\n',
+            encoding="utf-8",
+        )
+        res_node = core._resolve_windows_cmd_shim(str(node_shim))
+        self.assertEqual(
+            [Path(x).resolve() for x in res_node],
+            [(shim_root / "node.exe").resolve(), (shim_root / "node_modules" / "cc" / "cli.js").resolve()],
+        )
+        # Arbitrary or escaping launchers are refused
+        (shim_root / "evil.cmd").write_text('@echo off\r\n"%dp0%\\..\\outside.exe" %*\r\n', encoding="utf-8")
+        self.assertIsNone(core._resolve_windows_cmd_shim(str(shim_root / "evil.cmd")))
+        (shim_root / "plain.cmd").write_text("@echo off\r\necho %*\r\n", encoding="utf-8")
+        self.assertIsNone(core._resolve_windows_cmd_shim(str(shim_root / "plain.cmd")))
+
         # Test PowerShell adjacent-token quoting & Unicode smart quotes (cross-platform pure function)
         self.assertEqual(
             core.safe_powershell_substitute("cat {run_dir}/x.json", {"run_dir": r"C:\a b"}),
@@ -2507,41 +2573,38 @@ class TestWindowsNative(unittest.TestCase):
         self.assertIn("Delta", res_st.stdout.decode("utf-8", errors="replace"))
 
     def test_windows_locked_heartbeat_early_cancel_and_breakaway_warning(self) -> None:
-        # 1. Transient PermissionError during heartbeat must NOT kill a running worker
-        run_dir = self.root / "_orchestration" / "win_lock_hb"
-        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
-            (run_dir / sub).mkdir(parents=True, exist_ok=True)
-        spec = core.normalize_spec({
-            "campaign_name": "win_lock_hb",
-            "project_dir": str(self.root),
-            "stages": {
-                "02_scientists": [{
-                    "task_id": "s1",
-                    "backend": "shell",
-                    "command": [sys.executable, "-c", "import sys, time; time.sleep(0.7); open(sys.argv[1],'w').write('ok')", "{output_file}"],
-                    "output_file": "02_scientists/s1.txt",
-                }],
-            },
-        })
-        state = core.make_initial_state(spec, "win_lock_hb", run_dir, "foreground")
-        core.atomic_write_json(run_dir / "spec.json", spec)
-        core.atomic_write_json(run_dir / "state.json", state)
-        runner = core.CampaignRunner(run_dir)
-        real_update = runner.update_task
-        hb_errors = []
-
-        def flaky_update(tid, **fields):
-            if not fields and len(hb_errors) < 2:
-                hb_errors.append(tid)
-                raise PermissionError("simulated antivirus lock")
-            return real_update(tid, **fields)
-
-        with mock.patch.object(core, "HEARTBEAT_INTERVAL_SEC", 0.2), \
-             mock.patch.object(runner, "update_task", side_effect=flaky_update):
-            rc = runner.run()
-        self.assertEqual(rc, 0)
-        self.assertGreaterEqual(len(hb_errors), 1)
-        self.assertEqual(core.read_json(run_dir / "state.json")["status"], "done")
+        # 1. A real Windows lock on state.json (another process holds it open) must NOT kill the worker,
+        #    neither mid-task (heartbeats) nor across the final status save (held longer than 5 s).
+        for name, task_sec, hold_sec in (("win_lock_mid", 6.0, 3.0), ("win_lock_end", 2.0, 8.0)):
+            spec_lk = self.root / f"{name}.json"
+            spec_lk.write_text(json.dumps({
+                "campaign_name": name,
+                "project_dir": str(self.root),
+                "stages": {
+                    "02_scientists": [{
+                        "task_id": "s1",
+                        "backend": "shell",
+                        "command": [sys.executable, "-c", f"import sys, time; time.sleep({task_sec}); open(sys.argv[1],'w').write('ok')", "{output_file}"],
+                        "output_file": "02_scientists/s1.txt",
+                    }],
+                },
+            }), encoding="utf-8")
+            proc_lk = subprocess.Popen(
+                [sys.executable, "-m", "lab_orchestrator", "run", str(spec_lk), "--job-id", name],
+                env=self.env, cwd=str(self.root), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            run_lk = self.root / "_orchestration" / name
+            self._wait_state(run_lk, lambda s: s["tasks"]["s1"]["pid"] is not None)
+            time.sleep(0.5)
+            with open(run_lk / "state.json", "r", encoding="utf-8"):
+                time.sleep(hold_sec)
+            proc_lk.wait(timeout=90)
+            st_lk = core.read_json(run_lk / "state.json")
+            self.assertEqual(proc_lk.returncode, 0, f"{name}: {st_lk['tasks']['s1'].get('last_error')}")
+            self.assertEqual(st_lk["status"], "done", name)
+            self.assertEqual(st_lk["tasks"]["s1"]["status"], "done", name)
 
         # 2. Early cancel before runner boots prevents tasks from running
         run_early = self.root / "_orchestration" / "win_early"
@@ -2591,6 +2654,99 @@ class TestWindowsNative(unittest.TestCase):
             core.spawn_detached_windows_runner(run_brk, "win_brk", resume=False)
         self.assertEqual(len(calls), 2)
         self.assertIn("CREATE_BREAKAWAY_FROM_JOB", err_buf.getvalue())
+
+    def test_windows_powershell_substitution_executes_correctly(self) -> None:
+        resolved = core._resolve_windows_shell("powershell")
+        self.assertIsNotNone(resolved)
+        ps_exe = resolved[1]
+        tricky = self.root / "r d$x\u2019y'z`w"
+        tricky.mkdir()
+        dump = self.root / "dump.py"
+        dump.write_text(
+            "import json,sys; open(sys.argv[1],'a',encoding='utf-8').write(json.dumps(sys.argv[2:])+'\\n')\n",
+            encoding="utf-8",
+        )
+        R = str(tricky)
+        O = str(tricky / "o.txt")
+        vals = {"run_dir": R, "output_file": O}
+        cases = [
+            ("& $py $dump $log {run_dir}/x.json", [R + "/x.json"]),
+            ("$out={output_file}; & $py $dump $log $out", [O]),
+            ("& $py $dump $log --out={output_file}", ["--out=" + O]),
+            ("function d { & $py $dump $log @args }; d {run_dir}/a.txt,{run_dir}/b.txt", [R + "/a.txt", R + "/b.txt"]),
+            ("1 | ForEach-Object {& $py $dump $log {output_file}}", [O]),
+            ("$p = {run_dir}+'/x'; & $py $dump $log $p", [R + "/x"]),
+            ("& $py $dump $log {output_file}.bak", [O + ".bak"]),
+            ("$nm='q'; & $py $dump $log {run_dir}/$nm.txt", [R + "/q.txt"]),
+            ("& $py $dump $log \"$(Join-Path {run_dir} 'sub')\"", [R + "\\sub"]),
+            ("& $py $dump $log \"{run_dir}\\x\"", [R + "\\x"]),
+            ("& $py $dump $log '{run_dir}\\x'", [R + "\\x"]),
+            ("$s = @\"\np={run_dir}\n\"@\n& $py $dump $log $s", ["p=" + R]),
+            ("$s = @'\np={run_dir}\n'@\n& $py $dump $log $s", ["p=" + R]),
+            ("Set-Content -LiteralPath:{output_file} -Value 'v'; & $py $dump $log (Get-Content -LiteralPath {output_file})", ["v"]),
+        ]
+        failures = []
+        for idx, (tmpl, expected) in enumerate(cases):
+            log = self.root / f"ps_case_{idx}.jsonl"
+            prelude = f"$py='{sys.executable}'; $dump='{dump}'; $log='{log}'\n"
+            body = core.safe_powershell_substitute(tmpl, vals)
+            res = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-Command", prelude + body],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+            got = json.loads(log.read_text(encoding="utf-8").splitlines()[0]) if log.exists() else None
+            if got != expected:
+                failures.append((tmpl, body, expected, got, res.stderr.strip()[-300:]))
+        self.assertEqual(failures, [], f"PowerShell at {ps_exe}")
+
+    def test_windows_suspended_start_hard_killed_runner_leaves_no_child(self) -> None:
+        # Delay Job Object assignment inside the runner, then hard-kill the runner. Because the worker
+        # starts suspended until it joins the Job Object, it cannot spawn a child that escapes the job.
+        drv = self.root / "drv.py"
+        drv.write_text(
+            "import sys,time\nfrom lab_orchestrator import core\nD=float(sys.argv[1]); o=core._WindowsJobObject.assign\n"
+            "core._WindowsJobObject.assign=lambda s,h:(time.sleep(D),o(s,h))[1]\nsys.exit(core.main(sys.argv[2:]))\n",
+            encoding="utf-8",
+        )
+        child_code = (
+            "import subprocess,sys,time,pathlib\n"
+            "c=subprocess.Popen([sys.executable,'-c','import time; time.sleep(120)'])\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(c.pid)); time.sleep(120)"
+        )
+        for delay in ("0", "0.8"):
+            name = f"hk_{delay.replace('.', '_')}"
+            pid_file = self.root / f"{name}.pid"
+            spec_hk = self.root / f"{name}.json"
+            spec_hk.write_text(json.dumps({
+                "campaign_name": name,
+                "project_dir": str(self.root),
+                "stages": {"02_scientists": [{"task_id": "s", "backend": "shell", "command": [sys.executable, "-c", child_code, str(pid_file)]}]},
+            }), encoding="utf-8")
+            runner = subprocess.Popen(
+                [sys.executable, str(drv), delay, "run", str(spec_hk), "--job-id", name],
+                env=self.env, cwd=str(self.root), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not (pid_file.exists() and pid_file.read_text().strip()):
+                time.sleep(0.1)
+            self.assertTrue(pid_file.exists(), name)
+            child = int(pid_file.read_text())
+            worker = core.read_json(self.root / "_orchestration" / name / "state.json")["tasks"]["s"]["pid"]
+            time.sleep(0.5)
+            runner.kill()
+            runner.wait(timeout=10)
+            gone_deadline = time.monotonic() + 8
+            while time.monotonic() < gone_deadline and (core.is_pid_alive(child) or core.is_pid_alive(worker)):
+                time.sleep(0.1)
+            try:
+                self.assertFalse(core.is_pid_alive(worker), f"{name}: worker survived hard kill")
+                self.assertFalse(core.is_pid_alive(child), f"{name}: child escaped the Job Object")
+            finally:
+                for pid in (child, worker):
+                    if core.is_pid_alive(pid):
+                        core._win_terminate_pid(pid)
 
 
 if __name__ == "__main__":
