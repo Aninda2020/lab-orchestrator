@@ -1,10 +1,7 @@
 # lab-orchestrator 🧪
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">
-    <img src="docs/assets/banner-light.png" alt="lab-orchestrator: a smiling flask with a bow tie conducts four stages. Plan, run, audit, report." width="100%">
-  </picture>
+  <img src="docs/assets/banner.png" alt="lab-orchestrator: a smiling flask with a bow tie conducts four stages. Plan, run, audit, report." width="100%">
 </p>
 
 <p align="center">
@@ -33,10 +30,7 @@
 **Small and easy to inspect.** It is plain Python with no dependencies, and everything it does is saved as readable files in your project folder.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-dark.png">
-    <img src="docs/assets/workflow-light.png" alt="Four stages. Plan splits the goal into tasks. Scientists run on Gemini, Claude Code, any shell command, or Claude Science. Audit rechecks every claim against the raw files. If everything passes, Report writes it up. Any problem stops the campaign until a person decides." width="100%">
-  </picture>
+  <img src="docs/assets/workflow.png" alt="Four stages. Plan splits the goal into tasks. Scientists run on Gemini, Claude Code, any shell command, or Claude Science. Audit rechecks every claim against the raw files. If everything passes, Report writes it up. Any problem stops the campaign until a person decides." width="100%">
 </p>
 
 | I want to | Start here |
@@ -197,10 +191,7 @@ flowchart TD
 ### Disconnects and reboots
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/resume-dark.png">
-    <img src="docs/assets/resume-light.png" alt="Submit starts the campaign in tmux. After you disconnect, tasks keep running. If the computer reboots, progress is on disk. One resume command continues and skips finished tasks. Collect shows the checked results." width="100%">
-  </picture>
+  <img src="docs/assets/resume.png" alt="Submit starts the campaign in tmux. After you disconnect, tasks keep running. If the computer reboots, progress is on disk. One resume command continues and skips finished tasks. Collect shows the checked results." width="100%">
 </p>
 
 The campaign runs inside `tmux` on the computer where you submitted it, so closing your SSH session does not stop it. A reboot does. Afterwards, run `lab-orchestrator resume <job_id>`. Finished tasks are skipped, and interrupted ones start again.
