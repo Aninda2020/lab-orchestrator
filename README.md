@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/Aninda2020/lab-orchestrator/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aninda2020/lab-orchestrator/ci.yml?branch=main&style=flat-square&label=ci" alt="CI status"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-0B8F7A?style=flat-square" alt="Python 3.10 or newer"></a>
-  <a href="#supported-platforms"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-B86E00?style=flat-square" alt="Linux, macOS, and Windows"></a>
+  <a href="#supported-platforms"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-B86E00?style=flat-square" alt="Linux and Windows"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4655D6?style=flat-square" alt="Apache 2.0 license"></a>
 </p>
 
@@ -55,8 +55,8 @@
 | Python | 3.10 or newer (3.10 to 3.13 tested) | All functions | [python.org](https://www.python.org/downloads/) |
 | `pip` or `pipx` | Any current release | Installation | Included with most Python distributions |
 | `git` | Any current release | Installation from GitHub | [git-scm.com](https://git-scm.com/) |
-| `tmux` | Any current release | `submit` on Linux and macOS | `sudo apt install tmux` or `brew install tmux` |
-| `bash` | Any current release | String-form `shell` commands on Linux and macOS | Included with the operating system |
+| `tmux` | Any current release | `submit` on Linux | `sudo apt install tmux` |
+| `bash` | Any current release | String-form `shell` commands on Linux | Included with the operating system |
 | PowerShell or Git Bash | Windows PowerShell 5.1, PowerShell 7, or [Git for Windows](https://git-scm.com/downloads/win) | String-form `shell` commands on Windows | PowerShell 5.1 is included with Windows |
 | Free disk space | At least 0.1 GiB (1 GiB or more recommended) | State, logs, and results | Verified by `doctor` |
 
@@ -70,7 +70,7 @@ The package has no third-party Python dependencies.
 | Linux containers, SLURM, and CI | `run`, `resume --foreground` | Supported without `tmux` |
 | Windows (native) | `submit` (detached process), `run` | Fully supported. Automated tests and a complete AI campaign |
 | Windows with WSL2 | As for Linux | Expected to be compatible. Not yet validated |
-| macOS | `submit` (`tmux`), `run` | Supported. Automated tests only. A complete AI campaign has not yet been validated |
+| macOS | None | Not supported and not tested |
 
 ### AI tools and accounts
 
@@ -80,7 +80,7 @@ Only the tools referenced by a campaign are required. The complete cross-audited
 | :--- | :--- | :--- | :--- | :--- |
 | Antigravity CLI (`agy`). The Antigravity desktop application does not include it | `agy` | Google account with access to the [default Gemini models](#default-model-routing-policy). Google Workspace accounts require administrator enablement | See the vendor documentation | [Installation and sign-in](https://antigravity.google/docs/cli/install). Remote sessions: `agy login --no-browser` |
 | Claude Science (beta) | `external_handoff` | Claude Pro, Max, Ultra, Team, or Enterprise. Team and Enterprise plans require activation by an Owner | Access to the project directory through [a connected computer](https://claude.com/docs/claude-science-in-claude/your-own-compute) | [Overview](https://claude.com/docs/claude-science-in-claude/overview) |
-| Claude Code CLI (`claude`) | `claude_cli` | Claude Pro, Max, Ultra, Team, or Enterprise, or a Claude Console account | macOS 13, Windows 10 1809, Ubuntu 20.04, Debian 10, or Alpine 3.19, or newer. 4 GB of RAM | [Installation and sign-in](https://code.claude.com/docs/en/setup) |
+| Claude Code CLI (`claude`) | `claude_cli` | Claude Pro, Max, Ultra, Team, or Enterprise, or a Claude Console account | Windows 10 1809, Ubuntu 20.04, Debian 10, or Alpine 3.19, or newer. 4 GB of RAM | [Installation and sign-in](https://code.claude.com/docs/en/setup) |
 
 Usage is charged to the respective accounts and is subject to their limits. Vendor requirements were last verified in December 2026 and may change.
 
@@ -105,7 +105,7 @@ lab-orchestrator doctor --spec campaign.json --install-missing
 | Environment | Python version, state directory, disk space, `tmux`, GPU telemetry, `agy` installation and sign-in, `claude` installation |
 | Campaign (`--spec`) | Data paths, model routing, auditor independence, required tools, and Python packages |
 
-- `--install-missing` requests confirmation (`[y/N]`, or `--yes`) before using `pip`, `conda` or `mamba`, `brew`, or passwordless `sudo -n apt-get`. Commands that require interactive elevation are printed for manual execution.
+- `--install-missing` requests confirmation (`[y/N]`, or `--yes`) before using `pip`, `conda` or `mamba`, or passwordless `sudo -n apt-get`. Commands that require interactive elevation are printed for manual execution.
 - `submit` and `run` perform a preflight check automatically. `--skip-preflight` disables it.
 
 ## Installation
@@ -119,7 +119,7 @@ agy login
 | Command | Function |
 | :--- | :--- |
 | `pip install` | Installs `lab-orchestrator`. No other Python packages are required |
-| `lab-orchestrator setup` | Installs all missing requirements after one confirmation: the Antigravity CLI (`agy`), `tmux` on Linux and macOS, and the skill for Claude Code. With `--spec campaign.json`, it also installs the tools and packages declared by that campaign |
+| `lab-orchestrator setup` | Installs all missing requirements after one confirmation: the Antigravity CLI (`agy`), `tmux` on Linux, and the skill for Claude Code. With `--spec campaign.json`, it also installs the tools and packages declared by that campaign |
 | `agy login` | Signs in to the Google account. This step requires the account holder |
 
 | Option of `setup` | Effect |
@@ -128,7 +128,7 @@ agy login
 | `--with-claude` | Also installs the Claude Code CLI |
 | `--no-agy`, `--no-skill` | Omits the respective component |
 
-`agy` and `claude` are installed by the official installers of their vendors, in the folder of the current user and without administrator rights. Installation of `tmux` uses Homebrew, or `apt-get` with passwordless `sudo`. Otherwise, the required command is displayed.
+`agy` and `claude` are installed by the official installers of their vendors, in the folder of the current user and without administrator rights. Installation of `tmux` uses `apt-get` with passwordless `sudo`. Otherwise, the required command is displayed.
 
 If `agy` is not recognized immediately after installation, open a new terminal or use the full command displayed by `setup`.
 
@@ -144,7 +144,7 @@ pip install -e .
 
 ## Quickstart
 
-This minimal campaign requires no AI tools or accounts. It performs one computation, waits for an audit, and writes a report. On Linux and macOS, `submit` requires `tmux`. `run` is the foreground alternative on all platforms.
+This minimal campaign requires no AI tools or accounts. It performs one computation, waits for an audit, and writes a report. On Linux, `submit` requires `tmux`. `run` is the foreground alternative on all platforms.
 
 1. Save the following specification as `campaign.json`:
 
@@ -219,9 +219,9 @@ After installation, campaigns can be operated entirely in conversation. Claude w
 
 | Interface | Campaign runs on | Connection |
 | :--- | :--- | :--- |
-| Claude desktop app, **Code** tab | The same computer (Windows, macOS, or Linux) | [**Local** environment](https://code.claude.com/docs/en/desktop-quickstart) with the project folder selected |
+| Claude desktop app, **Code** tab | The same computer (Windows or Linux) | [**Local** environment](https://code.claude.com/docs/en/desktop-quickstart) with the project folder selected |
 | Claude Code CLI | The same computer | `claude`, started in the project directory |
-| Claude on the web or mobile | A remote Linux computer or Apple silicon Mac | [SSH or remote control](https://claude.com/docs/claude-science-in-claude/your-own-compute) |
+| Claude on the web or mobile | A remote Linux computer | [SSH or remote control](https://claude.com/docs/claude-science-in-claude/your-own-compute) |
 
 The skill for Claude Code is installed by `lab-orchestrator setup`.
 
@@ -348,13 +348,13 @@ logs/              One log per task, plus _orchestrator.log
 
 | Event | `submit` (detached) | `run` (foreground) |
 | :--- | :--- | :--- |
-| Terminal closed | Continues, in `tmux` on Linux and macOS or as a detached process on Windows | Stops cleanly |
+| Terminal closed | Continues, in `tmux` on Linux or as a detached process on Windows | Stops cleanly |
 | Computer rebooted | Stops | Stops |
 | Recovery | `lab-orchestrator resume <job_id>` | `lab-orchestrator resume <job_id>` |
 
 - On resumption, completed tasks are skipped and interrupted tasks restart.
 - On Windows, some terminals terminate all child processes on closure. `submit` displays a warning when this restriction applies.
-- On Linux and macOS, `nohup` keeps `run` active without `tmux`.
+- On Linux, `nohup` keeps `run` active without `tmux`.
 
 ### Campaign settings
 

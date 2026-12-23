@@ -5,7 +5,7 @@ description: "Coordinate detached, zero-timeout, multi-day or multi-week 4-tier 
 
 # Lab Orchestrator Skill (4-Tier Scientific Collaboration)
 
-Use `lab-orchestrator` to launch, monitor, cross-audit, and collect multi-day or multi-week research campaigns in shared project directories without hitting chat cell timeouts or losing compute. It runs on Linux, macOS, and Windows. Run every command on the computer that holds the project.
+Use `lab-orchestrator` to launch, monitor, cross-audit, and collect multi-day or multi-week research campaigns in shared project directories without hitting chat cell timeouts or losing compute. It runs on Linux and Windows. Run every command on the computer that holds the project.
 
 ## Conversational Operation
 
@@ -56,11 +56,11 @@ By default, `lab-orchestrator` keeps Gemini models on backend `agy` and blocks `
 ```bash
 lab-orchestrator doctor --spec /path/to/campaign_spec.json
 lab-orchestrator submit /path/to/campaign_spec.json
-# Or run in the foreground without tmux (macOS, containers, SLURM):
+# Or run in the foreground without tmux (containers, SLURM):
 lab-orchestrator run /path/to/campaign_spec.json
 ```
 
-`submit` runs a fast preflight check and returns immediately (<1s) with `job_id` and `run_dir` (and, on Linux and macOS, `tmux attach -t lab_<job_id>`). Pass `--install-missing` to install declared `required_tools`, `pip_packages`, or `conda_packages` safely before launch. `run` and `resume <job_id> --foreground` work without tmux. Use `--skip-preflight` only when you know why a check fails. Never poll in a tight shell loop or sleep in a notebook cell.
+`submit` runs a fast preflight check and returns immediately (<1s) with `job_id` and `run_dir` (and, on Linux, `tmux attach -t lab_<job_id>`). Pass `--install-missing` to install declared `required_tools`, `pip_packages`, or `conda_packages` safely before launch. `run` and `resume <job_id> --foreground` work without tmux. Use `--skip-preflight` only when you know why a check fails. Never poll in a tight shell loop or sleep in a notebook cell.
 
 ## 2. Check Status or Resume
 
