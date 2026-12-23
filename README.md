@@ -15,6 +15,7 @@
   <a href="#requirements">Requirements</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#operation-through-claude">Use with Claude</a> ·
   <a href="#worked-example">Example</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#stage-3-qc-stop-qc_blocked">Quality control</a> ·
@@ -194,6 +195,30 @@ Templates for a complete campaign and for the Claude Science skill:
 lab-orchestrator init-example --out ./example_campaign.json
 lab-orchestrator init-skill --out ./lab-orchestrator-skill
 ```
+
+## Operation through Claude
+
+After installation, campaigns can be operated entirely in conversation. Claude writes the specification, runs the commands, monitors progress, performs the assigned audit, and presents the results.
+
+| Interface | Campaign runs on | Connection |
+| :--- | :--- | :--- |
+| Claude desktop app, **Code** tab | The same computer (Windows, macOS, or Linux) | [**Local** environment](https://code.claude.com/docs/en/desktop-quickstart) with the project folder selected |
+| Claude Code CLI | The same computer | `claude`, started in the project directory |
+| Claude on the web or mobile | A remote Linux computer or Apple silicon Mac | [SSH or remote control](https://claude.com/docs/claude-science-in-claude/your-own-compute) |
+
+Installation of the skill for Claude Code (once per computer):
+
+```bash
+lab-orchestrator init-skill --out ~/.claude/skills/lab-orchestrator
+```
+
+Example request:
+
+```text
+Use lab-orchestrator to test whether treatment changes Vmax or Km in data/kinetics.csv. Analyze with Gemini, audit the claims independently, and report the results.
+```
+
+Account sign-in, software installation approval, and acceptance of QC issues (`--accept-qc`) remain with the researcher. Depending on the permission mode, Claude may request approval before running a command.
 
 ## Worked example
 

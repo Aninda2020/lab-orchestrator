@@ -5,7 +5,25 @@ description: "Coordinate detached, zero-timeout, multi-day or multi-week 4-tier 
 
 # Lab Orchestrator Skill (4-Tier Scientific Collaboration)
 
-Use `lab-orchestrator` to launch, monitor, cross-audit, and collect multi-day or multi-week research campaigns in shared project directories on a Linux workstation without hitting chat cell timeouts or losing compute.
+Use `lab-orchestrator` to launch, monitor, cross-audit, and collect multi-day or multi-week research campaigns in shared project directories without hitting chat cell timeouts or losing compute. It runs on Linux, macOS, and Windows. Run every command on the computer that holds the project.
+
+## Conversational Operation
+
+The researcher interacts only through the conversation. Run every command yourself, and do not ask the researcher to open a terminal, start a script, or edit JSON.
+
+1. Clarify the research question, source data, and acceptance criteria.
+2. Write the campaign specification, summarize it in plain language, and state which accounts it will use.
+3. Run `doctor --spec`, resolve what you can, and then run `submit`.
+4. Check `status` when asked or on a schedule. Report changes of state, not every check.
+5. Complete `external_handoff` tasks, including the Stage 3 audit, when `awaiting_external` appears.
+6. Run `collect` and present the audited results, with any limitations.
+
+Only the researcher can sign in to an account, approve software installation, or decide on `--accept-qc`.
+
+Platform notes:
+
+- **Windows:** `submit` starts a detached background process without `tmux`. If `lab-orchestrator` is not on `PATH`, use `python -m lab_orchestrator` (or `py -m lab_orchestrator`).
+- **Python tasks:** use the list form `["{python}", "script.py"]`, because `python3` is not available on every Windows installation.
 
 Every model runs strictly under its own standard policies and tools. Collaboration happens through immutable raw data on disk and atomic JSON/Markdown artifacts under `<project_dir>/_orchestration/<job_id>/`.
 
@@ -42,7 +60,7 @@ lab-orchestrator submit /path/to/campaign_spec.json
 lab-orchestrator run /path/to/campaign_spec.json
 ```
 
-`submit` runs a fast preflight check and returns immediately (<1s) with `job_id`, `run_dir`, and `tmux attach -t lab_<job_id>`. Pass `--install-missing` to install declared `required_tools`, `pip_packages`, or `conda_packages` safely before launch. `run` and `resume <job_id> --foreground` work without tmux. Use `--skip-preflight` only when you know why a check fails. Never poll in a tight shell loop or sleep in a notebook cell.
+`submit` runs a fast preflight check and returns immediately (<1s) with `job_id` and `run_dir` (and, on Linux and macOS, `tmux attach -t lab_<job_id>`). Pass `--install-missing` to install declared `required_tools`, `pip_packages`, or `conda_packages` safely before launch. `run` and `resume <job_id> --foreground` work without tmux. Use `--skip-preflight` only when you know why a check fails. Never poll in a tight shell loop or sleep in a notebook cell.
 
 ## 2. Check Status or Resume
 
@@ -56,7 +74,7 @@ For long-running resumable tools, checkpoint files containing `.ckp`, `.ckpt`, o
 
 ## 3. Complete `external_handoff` Tasks
 
-When a task pauses in `awaiting_external`, read `<run_dir>/02_scientists/<task_id>_REQUEST.md`, execute the managed bio-model or specialist workflow, write all declared outputs, and atomically write `<run_dir>/02_scientists/<task_id>_DONE.json`:
+When a task pauses in `awaiting_external`, read `<run_dir>/<stage>/<task_id>_REQUEST.md`, execute the managed bio-model or specialist workflow, write all declared outputs, and atomically write `<run_dir>/<stage>/<task_id>_DONE.json`:
 
 ```json
 {
