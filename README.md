@@ -24,11 +24,13 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-`lab-orchestrator` runs long research campaigns that use several AI agents and ordinary programs together. It works in four stages: plan, scientists, audit, and report. You start a campaign on a computer that stays on, disconnect, and come back to results that were checked against the raw files.
+`lab-orchestrator` runs research that takes hours, days, or weeks. You describe the work in one file, start it, and disconnect. AI agents and ordinary programs do the tasks, a separate audit checks their claims against the raw files, and only then is the report written.
 
-It coordinates **Antigravity / Gemini (`agy`)**, **Claude Science**, **Claude Code CLI (`claude`)**, and **any command you can run in a shell**. It is written in Python with no dependencies.
+**Use the tools you already have.** It coordinates Antigravity / Gemini (`agy`), Claude Science, Claude Code CLI (`claude`), and any command you can run in a shell.
 
-**It stops when something is wrong.** A claim that fails its audit, or an audit that is missing or unreadable, holds the campaign before the report is written. Only a person may let it continue anyway.
+**It stops when something is wrong.** A claim that fails its audit, or an audit that is missing or unreadable, holds the campaign before the report. Only a person may let it continue anyway.
+
+**Small and easy to inspect.** It is plain Python with no dependencies, and everything it does is saved as readable files in your project folder.
 
 <p align="center">
   <picture>
@@ -47,28 +49,32 @@ It coordinates **Antigravity / Gemini (`agy`)**, **Claude Science**, **Claude Co
 
 ## Installation
 
-Install it on the computer that will run the campaign. That can be your own machine, or a server or lab workstation that you reach over SSH. For long runs, pick one that stays on.
+Install `lab-orchestrator` on the computer that will run the campaign. That can be your own machine, or a server or lab workstation that you reach over SSH. For long runs, pick one that stays on.
 
-That computer needs:
+**That computer needs:**
 
-- Linux, or macOS with `tmux` installed (process checks are strongest on Linux, which provides `/proc`)
+- Linux (recommended) or macOS
 - Python 3.10 or newer
-- `tmux`, for example `sudo apt install tmux` or `brew install tmux`
+- `tmux`, which keeps the campaign running after you disconnect: `sudo apt install tmux` or `brew install tmux`
 
-Each of these is needed only if your campaign uses it:
+**Add these only if your campaign uses them:**
 
-- For `agy` tasks: [Antigravity CLI (`agy`)](https://antigravity.google), installed there and signed in with `agy login --no-browser`
-- For `claude_cli` tasks: Claude Code CLI (`claude`), installed there and signed in
-- For `external_handoff` tasks: Claude Science, able to read and write the campaign's project folder on that computer, for example over SSH
+| Task type | What you need |
+| :--- | :--- |
+| `agy` | [Antigravity CLI](https://antigravity.google) on the same computer, signed in with `agy login --no-browser` |
+| `claude_cli` | Claude Code CLI (`claude`) on the same computer, signed in |
+| `external_handoff` | Claude Science, able to read and write the campaign's project folder, for example over SSH |
 
-Install from GitHub:
+**Install from GitHub:**
 
 ```bash
 pip install git+https://github.com/Aninda2020/lab-orchestrator.git
 lab-orchestrator --version
 ```
 
-Or install an editable copy for development:
+If `pip` stops with `externally-managed-environment`, use `pipx install` with the same address, or install inside a virtual environment.
+
+To work on the code, install an editable copy:
 
 ```bash
 git clone https://github.com/Aninda2020/lab-orchestrator.git
@@ -78,7 +84,7 @@ pip install -e .
 
 ## Quickstart
 
-This example needs only `tmux`. It runs one computation, audits it, and writes a report.
+This example needs only `tmux`, with no AI tools or accounts. It runs one computation, waits for you to audit it, and then writes a report.
 
 1. Save this as `campaign.json`:
 
@@ -122,22 +128,43 @@ This example needs only `tmux`. It runs one computation, audits it, and writes a
    lab-orchestrator status hello
    ```
 
-3. The campaign now waits in `awaiting_external` for an audit. Read `_orchestration/hello/03_qc/audit_REQUEST.md`, check the result, and write the two files it asks for: the verdict (`audit_qc.json`, see [Audit format](#audit-format-and-audited_tasks)) and then the marker (`audit_DONE.json`).
+3. When the status shows `awaiting_external`, the campaign is waiting for its audit. In a real campaign, Claude Science would do this. Here, you are the auditor. Look at the result, then write the verdict and a marker that says you are done:
 
-4. When the audit passes, Stage 4 runs. Collect the results:
+   ```bash
+   cd _orchestration/hello
+   cat 02_scientists/compute.json
+   echo '{"audited_tasks": ["compute"], "overall_status": "pass", "claims": [{"claim": "The mean is 2.0.", "verdict": "supported"}]}' > 03_qc/audit_qc.json
+   echo '{"task_id": "audit", "status": "done"}' > 03_qc/audit_DONE.json
+   cd ../..
+   ```
+
+4. Within about 30 seconds the audit is picked up and the report is written. Collect the results:
 
    ```bash
    lab-orchestrator collect hello
    ```
 
-For a full four-stage example that uses `agy` and Claude Science, and for a skill file that teaches Claude Science the workflow:
+To see the campaign stop instead, submit it again with a new job ID and use `"verdict": "unsupported"` in step 3.
+
+**Next steps.** Save a full example that uses `agy` and Claude Science, and a skill file that teaches Claude Science the workflow:
 
 ```bash
 lab-orchestrator init-example --out ./example_campaign.json
 lab-orchestrator init-skill --out ./lab-orchestrator-skill
 ```
 
-## How It Fits Together
+## How it fits together
+
+A **campaign** is one JSON file that lists **tasks** in up to four stages. Each stage starts when the one before it has finished. Scientist and audit tasks can run side by side.
+
+| Stage | Its job | Folder |
+| :--- | :--- | :--- |
+| 1. Plan | Turn the goal into tasks, inputs, and checks | `01_plan/` |
+| 2. Scientists | Do the work: analysis, modelling, and long computations | `02_scientists/` |
+| 3. Audit (QC) | Check every claim against the raw files | `03_qc/` |
+| 4. Report | Write up only the claims that passed | `04_final/` |
+
+Leave out any stage you do not need. Without an audit stage, though, nothing is checked.
 
 <details>
 <summary>Detailed diagram: which tool does which job</summary>
@@ -176,13 +203,15 @@ flowchart TD
   </picture>
 </p>
 
-The campaign runs inside `tmux` on the computer where you submitted it, so closing your SSH session does not stop it. A reboot does stop it. Run `lab-orchestrator resume <job_id>` afterwards, and it continues from the last saved state.
+The campaign runs inside `tmux` on the computer where you submitted it, so closing your SSH session does not stop it. A reboot does. Afterwards, run `lab-orchestrator resume <job_id>`. Finished tasks are skipped, and interrupted ones start again.
 
 ### Backends
 
+Each task names a backend, which is the tool that runs it:
+
 | Backend | Runs | Retries |
 | :--- | :--- | :--- |
-| `agy` | One Antigravity CLI prompt | Without limit on rate limits and temporary server errors. Other errors get 2 retries by default (`max_non_transient_retries`). |
+| `agy` | One Antigravity CLI prompt | Keeps retrying after rate limits and temporary server errors. Other errors get 2 retries by default (`max_non_transient_retries`). |
 | `claude_cli` | One Claude Code CLI prompt | Same as `agy` |
 | `shell` | A command run by `bash` | Only on exit codes 75 and 124 by default (`retry_exit_codes`), or on any failure with `retry_on_failure: true` |
 | `external_handoff` | Work done elsewhere, such as in Claude Science | Waits for a `<task_id>_DONE.json` file, with no time limit |
@@ -211,7 +240,7 @@ By default, `lab-orchestrator` keeps **Gemini models strictly on `agy`** and **C
 | **Tier 3 (`03_qc`)** | Claude Science Reviewer audits `agy` and `shell` outputs | Default: `gemini-4-neon-xhigh` audits Claude outputs | None |
 | **Tier 4 (`04_final`)** | Claude Science (`figure-composer`, `paper-narrative`) | Default: `gemini-4-neon-high` (Iris, PyMOL, `.ipynb`) | None |
 
-## Stage 3 QC Stop (`qc_blocked`)
+## Stage 3 QC stop (`qc_blocked`)
 
 <p align="center">
   <img src="docs/assets/status.png" alt="Terminal output of the status command. The campaign is qc_blocked with 2 unresolved issues, and the report stage is still pending." width="100%">
@@ -225,7 +254,7 @@ Stage 4 starts only if every audit passes. Otherwise the campaign stops with sta
 - a missing, unreadable, or ambiguous audit, or one with no claims
 - a Stage 2 task that no audit lists in `audited_tasks`
 
-This is a result to act on, not a crash. To continue, do one of the following:
+This is a finding to act on, not a crash. You have two ways to continue:
 
 1. **Correct and re-audit.** Fix the problem, update the audit file, and run `lab-orchestrator resume <job_id>`.
 2. **Accept the result as it stands. Human researchers only.**
@@ -236,9 +265,7 @@ This is a result to act on, not a crash. To continue, do one of the following:
 
 > **Only a human researcher may run `--accept-qc`, never a model.** This includes agents, scripts, and scheduled jobs acting for a model. A model that meets `qc_blocked` must report the problems and wait.
 
-The reason and the accepted problems are recorded in `state.json` and shown by `status` and `collect`. New problems stop the campaign again. The orchestrator cannot tell who typed the command, so this is a rule to follow and not a technical lock.
-
-A campaign with no Stage 3 tasks is not checked.
+The reason and the accepted problems are recorded in `state.json` and shown by `status` and `collect`. New problems stop the campaign again. `lab-orchestrator` cannot tell who typed the command, so this is a rule to follow and not a technical lock.
 
 ### Audit format and `audited_tasks`
 
@@ -262,11 +289,11 @@ A campaign with no Stage 3 tasks is not checked.
 - `verdict` is `supported`, `needs_rewording`, or `unsupported`.
 - `overall_status` is `pass`, `revise`, or `fail`.
 
-The orchestrator checks that each task is listed. It cannot judge how thorough an audit was, so ask for at least one claim per task.
+`lab-orchestrator` checks that each task is listed. It cannot judge how thorough an audit was, so ask for at least one claim per task.
 
-## Outputs and Checkpoint Protection (`resume_files`)
+## Outputs and checkpoint protection (`resume_files`)
 
-Exit code 0 is not enough for a task to count as done. Its declared outputs must also exist, must not be empty, and must be new:
+A task counts as done only if it finishes without an error **and** its declared outputs exist, are not empty, and are new. This keeps old results from passing as fresh ones:
 
 - **Old outputs inside the run directory** are moved to a `.stale/` folder before the task starts, and put back if it fails. Old audit files are never put back.
 - **Existing files elsewhere in the project** stay where they are, but the task fails if it does not update them. If an `agy` or `claude_cli` task prints its answer instead of saving it, the answer replaces the old file and a copy of the old one is kept in `.stale/`.
@@ -282,9 +309,9 @@ Exit code 0 is not enough for a task to count as done. Its declared outputs must
 }
 ```
 
-List only true checkpoints, because they are not checked for being updated. Declare new outputs inside the run directory where you can: if a task overwrites an existing file elsewhere and then fails, the original is not restored.
+List only true checkpoints, because nothing checks that they were updated. Declare new outputs inside the run directory where you can: if a task overwrites an existing file elsewhere and then fails, the original is not restored.
 
-## CLI Commands
+## CLI commands
 
 | Command | What it does |
 | :--- | :--- |
@@ -310,19 +337,20 @@ To get updates during a long run, you can schedule a check in Antigravity chat:
 
 | Problem | What to do |
 | :--- | :--- |
+| `pip` says `externally-managed-environment` | Use `pipx`, or install inside a virtual environment. |
 | `tmux is not installed or not on PATH` | Install `tmux`, then submit again. |
-| Status is `running` but the session is `STOPPED` | The machine restarted or the session was killed. Run `resume <job_id>`. |
-| Status is `qc_blocked` | Read the listed problems with `status`, then see [Stage 3 QC Stop](#stage-3-qc-stop-qc_blocked). |
+| Status is `running` but the session is `STOPPED` | The computer restarted or the session was closed. Run `lab-orchestrator resume <job_id>`. |
+| Status is `qc_blocked` | The audit found a problem. Read the list in `status`, then see [Stage 3 QC Stop](#stage-3-qc-stop-qc_blocked). |
 | `missing QC audit coverage for Stage 2 task` | Add that `task_id` to `audited_tasks` in an audit that really checked it. |
 | A task stays in `awaiting_external` | Write the files named in its `_REQUEST.md`. The marker needs `"status": "done"`, the right `task_id`, and outputs that exist. |
-| A task stays in `waiting_retry` | A service limit or temporary error. The task's `last_error` shows the wait, and it retries by itself. |
+| A task stays in `waiting_retry` | It hit a service limit or a temporary error and will retry by itself. `status` shows the reason and the wait. |
 | `pre-existing output(s) were not updated` | The task finished without changing a file it declared. Check the command, or list the file in `resume_files` if it is a checkpoint. |
 | `Refusing Claude model ... on backend 'agy'` | This is the default [routing policy](#default-model-routing-policy). Use `external_handoff` or `claude_cli` for Claude models. |
 | A warning that sensitive variables were not forwarded | Set those keys in the environment of the computer that runs the campaign. Do not put them in `spec.json`. |
 
 The full record of a campaign is in `logs/_orchestrator.log`, and each task has its own log beside it.
 
-## Security Notes
+## Security notes
 
 - A campaign file can run any command as you. Submit only files that you have read.
 - Workers run with your account and can read and write your files, including `state.json`.
@@ -330,7 +358,7 @@ The full record of a campaign is in `logs/_orchestrator.log`, and each task has 
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup and [CHANGELOG.md](CHANGELOG.md) for changes.
+Bug reports and fixes are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up and test the code, and [CHANGELOG.md](CHANGELOG.md) for what has changed.
 
 ## License
 
