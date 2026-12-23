@@ -1,29 +1,65 @@
-# lab-orchestrator
+# lab-orchestrator 🧪
 
-[![CI](https://github.com/Aninda2020/lab-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/Aninda2020/lab-orchestrator/actions/workflows/ci.yml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">
+    <img src="docs/assets/banner-light.png" alt="lab-orchestrator: a smiling flask with a bow tie conducts four stages. Plan, run, audit, report." width="100%">
+  </picture>
+</p>
 
-Run long, multi-agent research campaigns that survive disconnects and reboots, and that stop for a human when an audit finds a problem.
+<p align="center">
+  <a href="https://github.com/Aninda2020/lab-orchestrator/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aninda2020/lab-orchestrator/ci.yml?branch=main&style=flat-square&label=ci" alt="CI status"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-0B8F7A?style=flat-square" alt="Python 3.10 or newer"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-none-0B8F7A?style=flat-square" alt="No dependencies"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4655D6?style=flat-square" alt="Apache 2.0 license"></a>
+</p>
 
-`lab-orchestrator` runs a campaign in four stages (plan, scientists, quality control, final report) inside a detached `tmux` session. It coordinates **Antigravity / Gemini (`agy`)**, **Claude Science**, **Claude Code CLI (`claude`)**, and **native compute (`shell`)**. It is written in Python and uses only the standard library.
+<p align="center">
+  <a href="#installation">Install</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#how-it-fits-together">How it works</a> ·
+  <a href="#stage-3-qc-stop-qc_blocked">QC stop</a> ·
+  <a href="#cli-commands">Commands</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
-- **No time limit.** Tasks can run for days or weeks after you disconnect.
-- **Resumable.** Progress is saved to disk after every change, so finished tasks are not repeated after a reboot.
-- **Cross-model audits.** A separate stage checks each result against the raw files before any report is written.
-- **Fails safe.** Unsupported, missing, or unreadable audit results stop the campaign, and old files never count as new work.
+`lab-orchestrator` runs long research campaigns that use several AI agents and ordinary programs together. It works in four stages: plan, scientists, audit, and report. You start a campaign on a computer that stays on, disconnect, and come back to results that were checked against the raw files.
 
-**Contents:** [Installation](#installation) | [Quickstart](#quickstart) | [Architecture](#architecture) | [Model routing](#default-model-routing-policy) | [QC stop](#stage-3-qc-stop-qc_blocked) | [Checkpoints](#outputs-and-checkpoint-protection-resume_files) | [CLI commands](#cli-commands) | [Troubleshooting](#troubleshooting) | [Security](#security-notes)
+It coordinates **Antigravity / Gemini (`agy`)**, **Claude Science**, **Claude Code CLI (`claude`)**, and **any command you can run in a shell**. It is written in Python with no dependencies.
+
+**It stops when something is wrong.** A claim that fails its audit, or an audit that is missing or unreadable, holds the campaign before the report is written. Only a person may let it continue anyway.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-dark.png">
+    <img src="docs/assets/workflow-light.png" alt="Four stages. Plan splits the goal into tasks. Scientists run on Gemini, Claude Code, any shell command, or Claude Science. Audit rechecks every claim against the raw files. If everything passes, Report writes it up. Any problem stops the campaign until a person decides." width="100%">
+  </picture>
+</p>
+
+| I want to | Start here |
+| :--- | :--- |
+| Try it in five minutes | [Quickstart](#quickstart) |
+| See which model does what | [Default model routing](#default-model-routing-policy) |
+| Know what happens when an audit fails | [Stage 3 QC stop](#stage-3-qc-stop-qc_blocked) |
+| Run something that takes days | [Disconnects and reboots](#disconnects-and-reboots) · [Checkpoints](#outputs-and-checkpoint-protection-resume_files) |
+| Fix a problem | [Troubleshooting](#troubleshooting) |
 
 ## Installation
 
-Requirements:
+Install it on the computer that will run the campaign. That can be your own machine, or a server or lab workstation that you reach over SSH. For long runs, pick one that stays on.
+
+That computer needs:
 
 - Linux, or macOS with `tmux` installed (process checks are strongest on Linux, which provides `/proc`)
 - Python 3.10 or newer
 - `tmux`, for example `sudo apt install tmux` or `brew install tmux`
-- Optional: [Antigravity CLI (`agy`)](https://antigravity.google), signed in with `agy login --no-browser`
-- Optional: Claude Science with access to the workstation, or Claude Code CLI (`claude`)
+
+Each of these is needed only if your campaign uses it:
+
+- For `agy` tasks: [Antigravity CLI (`agy`)](https://antigravity.google), installed there and signed in with `agy login --no-browser`
+- For `claude_cli` tasks: Claude Code CLI (`claude`), installed there and signed in
+- For `external_handoff` tasks: Claude Science, able to read and write the campaign's project folder on that computer, for example over SSH
 
 Install from GitHub:
 
@@ -101,7 +137,10 @@ lab-orchestrator init-example --out ./example_campaign.json
 lab-orchestrator init-skill --out ./lab-orchestrator-skill
 ```
 
-## Architecture
+## How It Fits Together
+
+<details>
+<summary>Detailed diagram: which tool does which job</summary>
 
 ```mermaid
 flowchart TD
@@ -125,6 +164,19 @@ flowchart TD
     QCS --> FIN["Tier 4: Final Presenter (04_final: report, .ipynb, figures, slides)"]
     FIN -->|"lab-orchestrator collect"| U
 ```
+
+</details>
+
+### Disconnects and reboots
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/resume-dark.png">
+    <img src="docs/assets/resume-light.png" alt="Submit starts the campaign in tmux. After you disconnect, tasks keep running. If the computer reboots, progress is on disk. One resume command continues and skips finished tasks. Collect shows the checked results." width="100%">
+  </picture>
+</p>
+
+The campaign runs inside `tmux` on the computer where you submitted it, so closing your SSH session does not stop it. A reboot does stop it. Run `lab-orchestrator resume <job_id>` afterwards, and it continues from the last saved state.
 
 ### Backends
 
@@ -160,6 +212,11 @@ By default, `lab-orchestrator` keeps **Gemini models strictly on `agy`** and **C
 | **Tier 4 (`04_final`)** | Claude Science (`figure-composer`, `paper-narrative`) | Default: `gemini-4-neon-high` (Iris, PyMOL, `.ipynb`) | None |
 
 ## Stage 3 QC Stop (`qc_blocked`)
+
+<p align="center">
+  <img src="docs/assets/status.png" alt="Terminal output of the status command. The campaign is qc_blocked with 2 unresolved issues, and the report stage is still pending." width="100%">
+</p>
+<p align="center"><sub>Real output from a small test campaign with made-up claims. Some lines and columns are left out.</sub></p>
 
 Stage 4 starts only if every audit passes. Otherwise the campaign stops with status `qc_blocked`, and `lab-orchestrator status <job_id>` lists each problem. Any of these stops it:
 
@@ -261,7 +318,7 @@ To get updates during a long run, you can schedule a check in Antigravity chat:
 | A task stays in `waiting_retry` | A service limit or temporary error. The task's `last_error` shows the wait, and it retries by itself. |
 | `pre-existing output(s) were not updated` | The task finished without changing a file it declared. Check the command, or list the file in `resume_files` if it is a checkpoint. |
 | `Refusing Claude model ... on backend 'agy'` | This is the default [routing policy](#default-model-routing-policy). Use `external_handoff` or `claude_cli` for Claude models. |
-| A warning that sensitive variables were not forwarded | Set those keys in the workstation environment. Do not put them in `spec.json`. |
+| A warning that sensitive variables were not forwarded | Set those keys in the environment of the computer that runs the campaign. Do not put them in `spec.json`. |
 
 The full record of a campaign is in `logs/_orchestrator.log`, and each task has its own log beside it.
 
