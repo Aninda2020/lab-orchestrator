@@ -7,7 +7,7 @@
   ],
   "enforce_cross_model_qc": true,
   "max_iterations": 1,
-  "required_tools": ["python3"],
+  "required_tools": [],
   "max_parallel_scientists": 3,
   "max_parallel_qc": 2,
   "stages": {
@@ -24,7 +24,7 @@
       {
         "task_id": "hpc_compute",
         "backend": "shell",
-        "command": "python3 scripts/run_analysis.py --input data/measurements.tsv --out {run_dir}/02_scientists/compute_metrics.tsv",
+        "command": ["{python}", "scripts/run_analysis.py", "--input", "data/measurements.tsv", "--out", "{run_dir}/02_scientists/compute_metrics.tsv"],
         "output_files": [
           "{run_dir}/02_scientists/compute_metrics.tsv"
         ]

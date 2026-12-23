@@ -341,7 +341,10 @@ Prompts, commands, and paths accept the following placeholders. Values in `shell
 | :--- | :--- |
 | Directories | `{project_dir}`, `{run_dir}`, `{stage_dir}`, `{plan_dir}`, `{scientists_dir}`, `{qc_dir}`, `{final_dir}`, `{logs_dir}` |
 | Files | `{output_file}`, `{raw_files}`, `{qc_feedback_file}` (most recent QC feedback) |
+| Programs | `{python}` (Python interpreter that runs `lab-orchestrator`, and the installation target of `pip_packages`) |
 | Identifiers | `{job_id}`, `{campaign_name}`, `{stage}`, `{task_id}`, `{iteration}` (revision round) |
+
+Python scripts should be started with `{python}`, for example `["{python}", "analysis.py"]`, because the command name `python3` is not available on every Windows installation.
 
 <details>
 <summary>PowerShell commands on Windows</summary>

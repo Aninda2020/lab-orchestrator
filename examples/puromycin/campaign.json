@@ -4,9 +4,6 @@
   "raw_data_paths": [
     "data/puromycin.csv"
   ],
-  "required_tools": [
-    "python3"
-  ],
   "pip_packages": [
     "numpy",
     "scipy"
@@ -20,7 +17,7 @@
         "task_id": "mm_fit",
         "backend": "shell",
         "command": [
-          "python3",
+          "{python}",
           "fit.py",
           "data/puromycin.csv",
           "{output_file}"

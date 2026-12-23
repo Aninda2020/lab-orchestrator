@@ -2443,6 +2443,7 @@ class CampaignRunner:
             "logs_dir": str(self.run_dir / "logs"),
             "iteration": str(self.state.get("iteration", 1)),
             "qc_feedback_file": str(self.state.get("latest_qc_feedback") or ""),
+            "python": sys.executable or "python3",
         }
         raw_list = [safe_substitute(str(p), base) for p in (task.get("raw_inputs") or self.spec.get("raw_data_paths") or [])]
         base["raw_files"] = ", ".join(raw_list)
@@ -4669,7 +4670,7 @@ def run_preflight(
         seen_tools: set[Tuple[str, str]] = {(tl, str(proj_root)) for tl in spec.get("required_tools", [])}
         for _, t in all_tasks:
             if t["backend"] == "shell" and isinstance(t.get("command"), list) and t["command"]:
-                cmd0 = safe_substitute(str(t["command"][0]), proj_vars)
+                cmd0 = safe_substitute(str(t["command"][0]), {**proj_vars, "python": sys.executable or "python3"})
                 if "{" not in cmd0:
                     t_cwd_str = safe_substitute(str(t.get("cwd") or spec["project_dir"]), proj_vars)
                     t_cwd = Path(t_cwd_str).expanduser() if "{" not in t_cwd_str else proj_root

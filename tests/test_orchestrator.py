@@ -2949,5 +2949,39 @@ class TestWindowsNative(unittest.TestCase):
         self.assertNotIn("waiting up to 300 s", log_txt)
 
 
+class TestPythonPlaceholder(unittest.TestCase):
+    def test_python_placeholder_runs_the_current_interpreter(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lo_py_", ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp).resolve()
+            code = "import sys; open(sys.argv[1], 'w', encoding='utf-8').write(sys.executable)"
+            spec = root / "spec.json"
+            spec.write_text(json.dumps({
+                "campaign_name": "py",
+                "project_dir": str(root),
+                "stages": {"02_scientists": [{
+                    "task_id": "a", "backend": "shell",
+                    "command": ["{python}", "-c", code, "{output_file}"],
+                    "output_file": "02_scientists/a.txt",
+                }]},
+            }), encoding="utf-8")
+            env = dict(os.environ, LAB_ORCH_HOME=str(root / "home"), PYTHONPATH=str(Path(core.__file__).resolve().parents[1]))
+            res = subprocess.run(
+                [sys.executable, "-m", "lab_orchestrator", "run", str(spec), "--job-id", "py"],
+                env=env, cwd=str(root), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            got = (root / "_orchestration" / "py" / "02_scientists" / "a.txt").read_text(encoding="utf-8")
+            self.assertTrue(os.path.samefile(got, sys.executable), got)
+
+    def test_packaged_examples_do_not_depend_on_a_python3_command(self) -> None:
+        root = Path(core.__file__).resolve().parent
+        paths = [root / "assets" / "example_campaign.json"]
+        repo_example = root.parents[1] / "examples" / "puromycin" / "campaign.json"
+        if repo_example.is_file():
+            paths.append(repo_example)
+        for path in paths:
+            self.assertNotIn("python3", path.read_text(encoding="utf-8"), str(path))
+
+
 if __name__ == "__main__":
     unittest.main()
