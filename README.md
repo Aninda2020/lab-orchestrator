@@ -7,11 +7,12 @@
 <p align="center">
   <a href="https://github.com/Aninda2020/lab-orchestrator/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aninda2020/lab-orchestrator/ci.yml?branch=main&style=flat-square&label=ci" alt="CI status"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-0B8F7A?style=flat-square" alt="Python 3.10 or newer"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-none-0B8F7A?style=flat-square" alt="No dependencies"></a>
+  <a href="#what-you-need"><img src="https://img.shields.io/badge/needs-tmux%20%2B%20your%20AI%20tools-B86E00?style=flat-square" alt="Needs tmux and your AI tools"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4655D6?style=flat-square" alt="Apache 2.0 license"></a>
 </p>
 
 <p align="center">
+  <a href="#what-you-need">What you need</a> ·
   <a href="#installation">Install</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#how-it-fits-together">How it works</a> ·
@@ -23,11 +24,11 @@
 
 `lab-orchestrator` runs research that takes hours, days, or weeks. You describe the work in one file, start it, and disconnect. AI agents and ordinary programs do the tasks, a separate audit checks their claims against the raw files, and only then is the report written.
 
-**Use the tools you already have.** It coordinates Antigravity / Gemini (`agy`), Claude Science, Claude Code CLI (`claude`), and any command you can run in a shell.
+**It uses your own AI tools.** It coordinates Gemini through Antigravity CLI (`agy`), Claude Science, Claude Code CLI (`claude`), and any command you can run in a shell. You install and sign in to these yourself. See [What you need](#what-you-need).
 
 **It stops when something is wrong.** A claim that fails its audit, or an audit that is missing or unreadable, holds the campaign before the report. Only a person may let it continue anyway.
 
-**Small and easy to inspect.** It is plain Python with no dependencies, and everything it does is saved as readable files in your project folder.
+**Small and easy to inspect.** The program itself is plain Python with no extra Python packages, and it saves everything as readable files in your project folder.
 
 <p align="center">
   <img src="docs/assets/workflow.png" alt="Four stages. Plan splits the goal into tasks. Scientists run on Gemini, Claude Code, any shell command, or Claude Science. Audit rechecks every claim against the raw files. If everything passes, Report writes it up. Any problem stops the campaign until a person decides." width="100%">
@@ -35,31 +36,55 @@
 
 | I want to | Start here |
 | :--- | :--- |
-| Try it in five minutes | [Quickstart](#quickstart) |
+| Check what to install and sign in to | [What you need](#what-you-need) |
+| Try it in five minutes, without AI tools | [Quickstart](#quickstart) |
 | See which model does what | [Default model routing](#default-model-routing-policy) |
 | Know what happens when an audit fails | [Stage 3 QC stop](#stage-3-qc-stop-qc_blocked) |
 | Run something that takes days | [Disconnects and reboots](#disconnects-and-reboots) · [Checkpoints](#outputs-and-checkpoint-protection-resume_files) |
 | Fix a problem | [Troubleshooting](#troubleshooting) |
 
+## What you need
+
+`lab-orchestrator` coordinates other tools. It does not include them, or access to any AI model. Set everything up on **the computer that will run the campaign**: your own machine, or a server or lab workstation that you reach over SSH. For long runs, pick one that stays on.
+
+### Always required
+
+| Requirement | Why | How to get it |
+| :--- | :--- | :--- |
+| Linux (recommended) or macOS | Runs the campaign | |
+| Python 3.10 or newer | Runs `lab-orchestrator` | [python.org](https://www.python.org/downloads/) |
+| `tmux` | Keeps the campaign running after you disconnect | `sudo apt install tmux` or `brew install tmux` |
+| `bash` | Runs `shell` tasks | Already on most systems |
+| `git` | Lets `pip` install from GitHub | `sudo apt install git` or `brew install git` |
+
+### AI tools and accounts
+
+For the full workflow, where Gemini and Claude check each other's work, set up Antigravity CLI **and** Claude Science. Claude Code CLI is an extra option. You need only the ones that your campaign uses.
+
+| Tool | Backend | Account or access you need | Set it up |
+| :--- | :--- | :--- | :--- |
+| **Antigravity CLI (`agy`)**, for Gemini models | `agy` | A Google account with access to the Gemini models in [Default model routing](#default-model-routing-policy) | [Install and sign in](https://antigravity.google/docs/cli/install). Over SSH, use `agy login --no-browser` |
+| **Claude Science** | `external_handoff` | A paid Claude plan that includes it. On Team and Enterprise plans, an Owner may need to turn it on | [Overview](https://claude.com/docs/claude-science-in-claude/overview), then [connect this computer](https://claude.com/docs/claude-science-in-claude/your-own-compute) so that it can read and write your project folder |
+| **Claude Code CLI (`claude`)** | `claude_cli` | A paid Claude plan or a Claude Console account | [Install and sign in](https://code.claude.com/docs/en/setup) |
+
+Usage counts against your own accounts and their limits. Plans and requirements change, so check the linked pages.
+
+### Programs that your tasks run
+
+Install any program that your `shell` tasks call, such as IQ-TREE, Foldseek, PyMOL, or R, along with the Python packages your own scripts import. A GPU is needed only if one of those programs needs it. If `nvidia-smi` is present, `status` also shows GPU use.
+
+### Check your setup
+
+```bash
+python3 --version
+tmux -V
+agy --version && agy models    # if you use Gemini: the models you plan to use should be listed
+claude --version               # if you use Claude Code CLI
+```
+
 ## Installation
 
-Install `lab-orchestrator` on the computer that will run the campaign. That can be your own machine, or a server or lab workstation that you reach over SSH. For long runs, pick one that stays on.
-
-**That computer needs:**
-
-- Linux (recommended) or macOS
-- Python 3.10 or newer
-- `tmux`, which keeps the campaign running after you disconnect: `sudo apt install tmux` or `brew install tmux`
-
-**Add these only if your campaign uses them:**
-
-| Task type | What you need |
-| :--- | :--- |
-| `agy` | [Antigravity CLI](https://antigravity.google) on the same computer, signed in with `agy login --no-browser` |
-| `claude_cli` | Claude Code CLI (`claude`) on the same computer, signed in |
-| `external_handoff` | Claude Science, able to read and write the campaign's project folder, for example over SSH |
-
-**Install from GitHub:**
+Install from GitHub, on the computer that will run the campaign:
 
 ```bash
 pip install git+https://github.com/Aninda2020/lab-orchestrator.git
@@ -329,6 +354,8 @@ To get updates during a long run, you can schedule a check in Antigravity chat:
 | Problem | What to do |
 | :--- | :--- |
 | `pip` says `externally-managed-environment` | Use `pipx`, or install inside a virtual environment. |
+| `agy` or `claude` `binary not found` | Install that tool on the computer that runs the campaign. See [What you need](#what-you-need). |
+| A task fails with `not signed in` | Sign in to that tool on the same computer, then run `lab-orchestrator resume <job_id>`. |
 | `tmux is not installed or not on PATH` | Install `tmux`, then submit again. |
 | Status is `running` but the session is `STOPPED` | The computer restarted or the session was closed. Run `lab-orchestrator resume <job_id>`. |
 | Status is `qc_blocked` | The audit found a problem. Read the list in `status`, then see [Stage 3 QC Stop](#stage-3-qc-stop-qc_blocked). |
