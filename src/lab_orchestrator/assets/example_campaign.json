@@ -5,6 +5,9 @@
     "/path/to/your/project/data/measurements.tsv",
     "/path/to/your/project/structures/"
   ],
+  "enforce_cross_model_qc": true,
+  "max_iterations": 1,
+  "required_tools": ["python3"],
   "max_parallel_scientists": 3,
   "max_parallel_qc": 2,
   "stages": {
@@ -37,6 +40,7 @@
       {
         "task_id": "claude_science_biomodel",
         "backend": "external_handoff",
+        "target_app": "Claude Science",
         "prompt": "Run the managed bio-model prediction workflow in Claude Science on structures/ and save outputs into {run_dir}/02_scientists/.",
         "output_files": [
           "{run_dir}/02_scientists/biomodel_metrics.json"
@@ -54,6 +58,7 @@
       {
         "task_id": "claude_audits_gemini",
         "backend": "external_handoff",
+        "target_app": "Claude Science",
         "prompt": "In Claude Science, independently recompute every claim in {run_dir}/02_scientists/compute_metrics.tsv and {run_dir}/02_scientists/gemini_analysis.json directly from raw files, write {run_dir}/03_qc/claude_audits_gemini.json with audited_tasks=[\"hpc_compute\", \"gemini_scientist\"], and write the DONE marker.",
         "output_files": [
           "{run_dir}/03_qc/claude_audits_gemini.json"

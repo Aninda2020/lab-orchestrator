@@ -661,6 +661,21 @@ def _tmux_target(session_name: str) -> str:
 def is_pid_alive(pid: Optional[int]) -> bool:
     if not pid or pid <= 0:
         return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -941,17 +956,27 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
     else:
         max_retry_minutes = None
 
-    def _validate_str_list(field_name: str) -> List[str]:
+    def _validate_str_list(field_name: str, pattern: Optional[str] = None, reject_chars: str = "") -> List[str]:
         val = raw_spec.get(field_name, [])
         if val is None:
             return []
         if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
             raise ValueError(f"spec.json '{field_name}' must be a list of non-empty strings.")
-        return [x.strip() for x in val]
+        out_list: List[str] = []
+        for x in val:
+            s = x.strip()
+            if s.startswith("-"):
+                raise ValueError(f"spec.json '{field_name}' entry {s!r} cannot start with '-'.")
+            if reject_chars and any(ch in s for ch in reject_chars):
+                raise ValueError(f"spec.json '{field_name}' entry {s!r} contains disallowed character(s).")
+            if pattern and not re.fullmatch(pattern, s):
+                raise ValueError(f"spec.json '{field_name}' entry {s!r} has invalid format.")
+            out_list.append(s)
+        return out_list
 
-    required_tools = _validate_str_list("required_tools")
-    pip_packages = _validate_str_list("pip_packages")
-    conda_packages = _validate_str_list("conda_packages")
+    required_tools = _validate_str_list("required_tools", reject_chars=" \t\n\r;|&$`<>")
+    pip_packages = _validate_str_list("pip_packages", pattern=r"[A-Za-z0-9][A-Za-z0-9._\-\[\],<>=!~ ]*")
+    conda_packages = _validate_str_list("conda_packages", pattern=r"[A-Za-z0-9][A-Za-z0-9._\-<>=!~*]*")
 
     normalized_stages: Dict[str, List[Dict[str, Any]]] = {}
     seen_ids: Dict[str, int] = {}
@@ -1000,6 +1025,24 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
             nt["task_id"] = tid
             nt["stage"] = stage_name
             nt["depends_on"] = list(deps)
+            if "max_retry_minutes" in nt and nt["max_retry_minutes"] is not None:
+                mrm = nt["max_retry_minutes"]
+                if isinstance(mrm, bool) or not isinstance(mrm, (int, float)) or float(mrm) <= 0:
+                    raise ValueError(f"Task '{tid}' field 'max_retry_minutes' must be a positive number or null (got {mrm!r}).")
+                nt["max_retry_minutes"] = float(mrm)
+            if "poll_interval_seconds" in nt and nt["poll_interval_seconds"] is not None:
+                nt["poll_interval_seconds"] = _validate_positive_int(f"task '{tid}' poll_interval_seconds", nt["poll_interval_seconds"])
+            if "max_non_transient_retries" in nt and nt["max_non_transient_retries"] is not None:
+                mnt = nt["max_non_transient_retries"]
+                if isinstance(mnt, bool) or not isinstance(mnt, int) or mnt < 0:
+                    raise ValueError(f"Task '{tid}' field 'max_non_transient_retries' must be an integer >= 0 (got {mnt!r}).")
+            if "max_retries" in nt and nt["max_retries"] is not None:
+                mr = nt["max_retries"]
+                if isinstance(mr, bool) or not isinstance(mr, int) or mr < 0:
+                    raise ValueError(f"Task '{tid}' field 'max_retries' must be an integer >= 0 or null (got {mr!r}).")
+            if "model_family" in nt and nt["model_family"] is not None:
+                if not isinstance(nt["model_family"], str) or not nt["model_family"].strip():
+                    raise ValueError(f"Task '{tid}' field 'model_family' must be a non-empty string.")
             norm_tasks.append(nt)
         normalized_stages[stage_name] = norm_tasks
 
@@ -1797,6 +1840,16 @@ class CampaignRunner:
                 "- `\"claims\"`: non-empty list of objects where each `\"verdict\"` is one of `\"supported\"`, `\"needs_rewording\"`, or `\"unsupported\"`\n"
             )
 
+        rev_block = ""
+        if task["stage"] == "02_scientists" and self.state.get("latest_qc_feedback"):
+            rev_block = (
+                f"\n\n## Revision Round Feedback (Round {self.state.get('iteration', 1)})\n"
+                f"Read the Stage 3 QC feedback file at `{self.state['latest_qc_feedback']}` and address "
+                "every flagged issue directly from the raw data on disk. Note that well-supported negative "
+                "or null findings are valid `'supported'` scientific outcomes; never fabricate support for "
+                "an unsupported claim.\n"
+            )
+
         req_md = (
             f"# External Handoff Request: `{task_id}`\n\n"
             f"- **Job ID:** `{self.state['job_id']}`\n"
@@ -1809,6 +1862,7 @@ class CampaignRunner:
             + ("\n".join(f"- `{p}`" for p in raw_inputs) if raw_inputs else "- *(see project directory)*")
             + "\n\n## Task Instructions\n"
             + instructions
+            + rev_block
             + qc_req_block
             + "\n\n## Expected Output Artifacts\n"
             + ("\n".join(f"- `{p}`" for p in expected_artifacts) if expected_artifacts else "- *(list produced paths in DONE.json)*")
@@ -2080,9 +2134,12 @@ class CampaignRunner:
                         file_covered: set[str] = set()
                         _collect_audited_ids(data.get("audited_task"), file_covered)
                         _collect_audited_ids(data.get("audited_tasks"), file_covered)
-                        file_auditor_family = (
-                            str(data.get("auditor_family") or "").strip().lower() or qc_default_family
-                        )
+                        if qc_default_family == "external":
+                            file_auditor_family = (
+                                str(data.get("auditor_family") or "").strip().lower() or "external"
+                            )
+                        else:
+                            file_auditor_family = qc_default_family
                         claims = data.get("claims")
                         overall = str(data.get("overall_status", "unknown")).lower().strip()
                         task_counts = {"supported": 0, "needs_rewording": 0, "unsupported": 0}
@@ -2370,7 +2427,8 @@ class CampaignRunner:
             self.log("Campaign cancelled cleanly.")
             return False, ran_any, 130
 
-        if not ok and getattr(self, "_quota_paused", False):
+        any_real_fail = any(self.state["tasks"][t["task_id"]]["status"] == "failed" for t in tasks)
+        if not ok and getattr(self, "_quota_paused", False) and not any_real_fail:
             with self.lock:
                 self.state["status"] = "quota_paused"
                 self.state["orchestrator_pid"] = None
@@ -2442,12 +2500,18 @@ class CampaignRunner:
                     history = list(self.state.get("iteration_history") or [])
                     prev_sig = history[-1].get("blocking_signature") if history else None
                     stagnated = (prev_sig is not None) and (prev_sig == cur_sig)
+                    structural_block = any("same_model_family_audit" in str(b.get("reason", "")) for b in blocking)
 
-                    if current_iter >= max_iterations or stagnated or not self.spec["stages"].get("02_scientists"):
+                    if current_iter >= max_iterations or stagnated or structural_block or not self.spec["stages"].get("02_scientists"):
                         if stagnated:
                             self.log(
                                 f"QC revision loop stopped early at round {current_iter}: "
                                 "blocking issues stagnated (identical to previous round)."
+                            )
+                        elif structural_block:
+                            self.log(
+                                f"QC revision loop stopped immediately at round {current_iter}: "
+                                "same_model_family_audit is a spec configuration issue that cannot be resolved by retrying Stage 2."
                             )
                         self._qc_gate_blocks(finalize_stop=True)
                         return 3
@@ -2488,9 +2552,26 @@ class CampaignRunner:
                             ts["output_files"] = []
                     self.save_state()
 
+                    run_root = self.run_dir.resolve()
                     for t in self.spec["stages"].get("02_scientists", []):
                         if t["task_id"] in flagged_sci:
                             _archive_file(sci_dir / f"{t['task_id']}_DONE.json", sci_dir)
+                            if t["backend"] == "external_handoff":
+                                bvars = self._base_vars(t)
+                                ext_outs = [
+                                    Path(safe_substitute(str(p), bvars))
+                                    for p in (t.get("expected_outputs") or t.get("output_files") or [])
+                                ]
+                                ext_outs = [p if p.is_absolute() else (self.run_dir / p) for p in ext_outs]
+                                protected_ext = self._protected_outputs(t, ext_outs)
+                                for p in ext_outs:
+                                    if p.resolve() in protected_ext:
+                                        continue
+                                    try:
+                                        p.resolve().relative_to(run_root)
+                                        _archive_file(p, sci_dir)
+                                    except ValueError:
+                                        pass
                     for qt in qc_tasks:
                         _archive_file(qc_dir / f"{qt['task_id']}_DONE.json", qc_dir)
                         for p in self.expected_output_paths(qt):
@@ -2708,7 +2789,13 @@ def run_preflight(
 
     # 3. Free disk space
     try:
-        disk_target = Path(spec["project_dir"]) if spec and Path(spec["project_dir"]).exists() else ORCHESTRATOR_HOME
+        disk_target = ORCHESTRATOR_HOME
+        if spec:
+            cand = Path(spec["project_dir"]).expanduser()
+            while not cand.exists() and cand.parent != cand:
+                cand = cand.parent
+            if cand.exists():
+                disk_target = cand
         usage = shutil.disk_usage(str(disk_target))
         free_gib = usage.free / (1024 ** 3)
         if usage.free < 100 * 1024 * 1024:
@@ -2771,6 +2858,9 @@ def run_preflight(
                 summary_line = msg[0] if msg else f"exit {ap.returncode}"
                 if ap.returncode == 0:
                     _add("agy_auth", "ok", summary_line)
+                elif spec is not None and uses_agy:
+                    _add("agy_auth", "fail", f"not signed in ({summary_line}); run `agy login`", blocking=True)
+                    manual_actions.append("Run `agy login` (or `agy login --no-browser` over SSH).")
                 else:
                     _add("agy_auth", "warn", f"not signed in ({summary_line}); run `agy login`")
             except Exception as exc:
@@ -2841,7 +2931,23 @@ def run_preflight(
                 else:
                     _add("cross_model_qc", "ok", "independent Stage 3 auditor family configured")
 
-        # 8d. Required tools + list-form shell command[0]
+        # 8d. Required tools + list-form shell command[0] + bash for string-form shell commands
+        uses_str_shell = any(
+            t["backend"] == "shell" and isinstance(t.get("command"), str) for _, t in all_tasks
+        )
+        if uses_str_shell:
+            bash_bin = shutil.which("bash")
+            if bash_bin:
+                _add("shell_bash", "ok", bash_bin)
+            else:
+                _add(
+                    "shell_bash",
+                    "fail",
+                    "`bash` not found on PATH (required for string-form shell commands; install bash or use list-form `command`)",
+                    blocking=True,
+                )
+                manual_actions.append("Install `bash` (or use WSL2 on Windows) or rewrite shell tasks as list-form `command`.")
+
         tools_to_check: List[str] = list(spec.get("required_tools", []))
         for _, t in all_tasks:
             if t["backend"] == "shell" and isinstance(t.get("command"), list) and t["command"]:
@@ -2888,11 +2994,16 @@ def run_preflight(
         tool_items = [m for m in missing_installable if m["kind"] == "tool"]
 
         if pip_items:
-            plan_cmds.append((
-                "pip",
-                [sys.executable, "-m", "pip", "install", *[m["name"] for m in pip_items]],
-                pip_items,
-            ))
+            if importlib.util.find_spec("pip") is not None:
+                plan_cmds.append((
+                    "pip",
+                    [sys.executable, "-m", "pip", "install", *[m["name"] for m in pip_items]],
+                    pip_items,
+                ))
+            else:
+                manual_actions.append(
+                    f"Install pip for {sys.executable} and run: pip install {' '.join(m['name'] for m in pip_items)}"
+                )
         if conda_items:
             conda_exe = shutil.which("mamba") or shutil.which("conda")
             if conda_exe:
@@ -3143,6 +3254,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"QC STOP:  {len(blocking)} unresolved issue(s); Stage 4 not started")
         for b in blocking:
             print(f"    - [{b['task_id']}] {b['reason']} {b['claim']}")
+    if state.get("status") == "quota_paused":
+        paused_ids = [t["task_id"] for t in tasks if t["status"] == "quota_paused"]
+        print(
+            f"QUOTA PAUSED: task(s) {paused_ids} reached max_retry_minutes; "
+            f"run `lab-orchestrator resume {state['job_id']}` when quota recovers."
+        )
     if state.get("qc_override"):
         print(f"QC override: {state['qc_override']['reason']} ({state['qc_override']['accepted_at']})")
     print("-" * 106)
@@ -3180,7 +3297,22 @@ def cmd_resume(args: argparse.Namespace) -> int:
             "accepted_at": utc_now_iso(),
             "accepted": state.get("qc_summary", {}).get("blocking", []),
         }
-    if session_name != "foreground" and tmux_session_exists(session_name):
+    if session_name == "foreground":
+        orch_pid = state.get("orchestrator_pid")
+        orch_start = state.get("orchestrator_pid_starttime")
+        orch_boot = state.get("orchestrator_boot_id")
+        cur_boot = _get_boot_id()
+        if orch_pid and is_pid_alive(orch_pid):
+            boot_ok = (not cur_boot) or (not orch_boot) or (orch_boot == cur_boot)
+            start_ok = (not Path("/proc").is_dir()) or (bool(orch_start) and _get_pid_starttime(orch_pid) == orch_start)
+            if boot_ok and start_ok and not args.force:
+                print(
+                    f"Campaign '{args.job_id}' is already running in foreground (PID={orch_pid}). "
+                    "Use `status` or pass --force.",
+                    file=sys.stderr,
+                )
+                return 1
+    elif tmux_session_exists(session_name):
         if not args.force:
             print(f"Campaign '{args.job_id}' is already running in tmux session '{session_name}'. Use `status` or pass --force.", file=sys.stderr)
             return 1
@@ -3227,6 +3359,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
     # Reset interrupted/failed/cancelled/quota_paused tasks back to pending while keeping verified 'done' tasks intact
     for t in state["tasks"].values():
         if t["status"] in ("running", "waiting_retry", "awaiting_external", "failed", "cancelled", "quota_paused"):
+            if t["status"] == "quota_paused":
+                t["retries"] = 0
             t["status"] = "pending"
             t["pid"] = None
             t["pgid"] = None
@@ -3260,16 +3394,22 @@ def cmd_collect(args: argparse.Namespace) -> int:
     qc_summary_path = run_dir / "03_qc" / "qc_summary.json"
     qc_summary = read_json(qc_summary_path) if qc_summary_path.exists() else state.get("qc_summary")
 
-    final_files = sorted(str(p) for p in (run_dir / "04_final").rglob("*") if p.is_file())
+    final_files = sorted(
+        str(p) for p in (run_dir / "04_final").rglob("*") if p.is_file() and ".stale" not in p.parts
+    )
     stage_outputs = {}
     for st in STAGES_ORDER:
-        stage_outputs[st] = sorted(str(p) for p in (run_dir / st).rglob("*") if p.is_file())
+        stage_outputs[st] = sorted(
+            str(p) for p in (run_dir / st).rglob("*") if p.is_file() and ".stale" not in p.parts
+        )
 
     if args.json:
         print(json.dumps({
             "job_id": state["job_id"],
             "campaign_name": state["campaign_name"],
             "status": state["status"],
+            "iteration": state.get("iteration", 1),
+            "iteration_history": state.get("iteration_history", []),
             "approved": state.get("status") == "done",
             "qc_summary": qc_summary,
             "final_deliverables": final_files if state.get("status") == "done" else [],
@@ -3278,7 +3418,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
         }, indent=2))
         return 0
 
-    print(f"Campaign: {state['campaign_name']}  |  Job ID: {state['job_id']}  |  Status: {state['status']}")
+    iter_suffix = f"  |  Round: {state.get('iteration', 1)}" if state.get("iteration", 1) > 1 else ""
+    print(f"Campaign: {state['campaign_name']}  |  Job ID: {state['job_id']}  |  Status: {state['status']}{iter_suffix}")
     print(f"Run Dir:  {run_dir}")
     print("\n=== Stage 3 QC Summary ===")
     if qc_summary:
@@ -3327,7 +3468,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     active_tids = {
         tid
         for tid, t in state["tasks"].items()
-        if t["status"] in ("pending", "running", "waiting_retry", "awaiting_external")
+        if t["status"] in ("pending", "running", "waiting_retry", "awaiting_external", "quota_paused")
     }
 
     cancel_flag = run_dir / ".cancelling"
@@ -3385,7 +3526,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
                         except OSError:
                             pass
                 t["stashed_outputs"] = {}
-            if tid in active_tids or t["status"] in ("pending", "running", "waiting_retry", "awaiting_external"):
+            if tid in active_tids or t["status"] in ("pending", "running", "waiting_retry", "awaiting_external", "quota_paused"):
                 t["status"] = "cancelled"
                 t["pid"] = None
                 t["pgid"] = None
@@ -3401,7 +3542,10 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             except OSError:
                 pass
 
-    print(f"Cancelled campaign '{args.job_id}' (tmux session '{session_name}' terminated; state marked cancelled).")
+    if is_fg:
+        print(f"Cancelled campaign '{args.job_id}' (foreground process terminated; state marked cancelled).")
+    else:
+        print(f"Cancelled campaign '{args.job_id}' (tmux session '{session_name}' terminated; state marked cancelled).")
     return 0
 
 
