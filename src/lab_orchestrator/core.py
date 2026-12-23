@@ -76,19 +76,19 @@ def resolve_agy_model(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) ->
     return model
 
 
-_CLAUDE_FAM_RE = re.compile(r"(?<![a-z])(?:claude|anthropic|opus|sonnet|haiku)(?![a-z])", re.IGNORECASE)
-_GEMINI_FAM_RE = re.compile(r"(?<![a-z])(?:gemini|antigravity)(?![a-z])", re.IGNORECASE)
+_CLAUDE_WORD_RE = re.compile(r"(?<![a-z])(?:opus|sonnet|haiku)(?![a-z])", re.IGNORECASE)
+_GEMINI_WORD_RE = re.compile(r"(?<![a-z])(?:neon|carbon|hydrogen|helium)-(?:low|medium|high|xhigh)(?![a-z])", re.IGNORECASE)
 
 
 def _normalize_family(value: Any, default: str = "external") -> str:
-    """Map a free-text family label (e.g. 'Claude-Opus-5', 'Opus 5', 'Gemini in Antigravity') to 'claude' or 'gemini'."""
+    """Map a free-text family label (e.g. 'ClaudeScience', 'Opus 5', 'GeminiCLI') to 'claude' or 'gemini'."""
     if not isinstance(value, str):
         return default
     s = value.strip().lower()
     if not s:
         return default
-    is_claude = bool(_CLAUDE_FAM_RE.search(s))
-    is_gemini = bool(_GEMINI_FAM_RE.search(s))
+    is_claude = ("claude" in s) or ("anthropic" in s) or bool(_CLAUDE_WORD_RE.search(s))
+    is_gemini = ("gemini" in s) or ("antigravity" in s) or bool(_GEMINI_WORD_RE.search(s))
     if is_claude and is_gemini:
         return default
     if is_claude:
@@ -757,6 +757,26 @@ def _terminate_verified_pid(
         pass
 
 
+def _is_verified_pid_alive(
+    pid: Optional[int],
+    expected_starttime: Optional[str],
+    expected_boot_id: Optional[str] = None,
+) -> bool:
+    """Return True iff `pid` is alive and matches its recorded boot_id and POSIX start time."""
+    if not pid or pid <= 0 or not is_pid_alive(pid):
+        return False
+    cur_boot = _get_boot_id()
+    if cur_boot and expected_boot_id and expected_boot_id != cur_boot:
+        return False
+    if os.name == "posix":
+        if not expected_starttime:
+            return False
+        cur_start = _get_pid_starttime(pid)
+        if not cur_start or cur_start != expected_starttime:
+            return False
+    return True
+
+
 def _tmux_target(session_name: str) -> str:
     """Return exact tmux target name (`=name`) to prevent prefix matching."""
     return session_name if session_name.startswith("=") else f"={session_name}"
@@ -1224,11 +1244,13 @@ def _make_task_state(spec: Dict[str, Any], run_dir: Path, stage_name: str, t: Di
 
 
 def _sync_spec_tasks_to_state(spec: Dict[str, Any], state: Dict[str, Any], run_dir: Path) -> bool:
-    """Add any newly added tasks from spec.json into state['tasks'] as pending."""
+    """Normalize newly added spec tasks (stage/depends_on) and register them in state['tasks'] as pending."""
     changed = False
     tasks_map = state.setdefault("tasks", {})
     for stage_name in STAGES_ORDER:
         for t in spec.get("stages", {}).get(stage_name, []):
+            t.setdefault("stage", stage_name)
+            t.setdefault("depends_on", [])
             tid = t["task_id"]
             if tid not in tasks_map:
                 tasks_map[tid] = _make_task_state(spec, run_dir, stage_name, t)
@@ -1322,7 +1344,7 @@ class CampaignRunner:
         self.spec_path = self.run_dir / "spec.json"
         self.state_path = self.run_dir / "state.json"
         self.orch_log = self.run_dir / "logs" / "_orchestrator.log"
-        self.spec: Dict[str, Any] = read_json(self.spec_path)
+        self.spec: Dict[str, Any] = normalize_spec(read_json(self.spec_path))
         self.state: Dict[str, Any] = read_json(self.state_path)
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -1420,13 +1442,14 @@ class CampaignRunner:
         return True
 
     def _sleep_interruptible(self, seconds: float, task_id: str) -> bool:
-        """Sleep up to `seconds`, emitting heartbeats every 15s. Returns False if cancelled."""
+        """Sleep up to `seconds`, waking immediately on stop_event and emitting heartbeats every 15s."""
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             if self.stop_event.is_set():
                 return False
-            chunk = min(HEARTBEAT_INTERVAL_SEC, max(0.2, deadline - time.monotonic()))
-            time.sleep(chunk)
+            chunk = min(HEARTBEAT_INTERVAL_SEC, max(0.05, deadline - time.monotonic()))
+            if self.stop_event.wait(chunk):
+                return False
             self.update_task(task_id)
         return not self.stop_event.is_set()
 
@@ -2167,17 +2190,22 @@ class CampaignRunner:
                     changed = True
 
         if dirty_ids:
+            dirty_prev_outputs: Dict[str, List[str]] = {}
             with self.lock:
                 for tid in dirty_ids:
                     ts = self.state["tasks"][tid]
                     if ts.get("status") == "done":
+                        dirty_prev_outputs[tid] = list(ts.get("output_files") or [])
                         ts["status"] = "pending"
                         ts["ended_at"] = None
                         ts["last_error"] = None
                         ts["output_files"] = []
-                        if remaining[tid]["backend"] == "external_handoff":
-                            _archive_file(self.run_dir / stage_name / f"{tid}_DONE.json", self.run_dir / stage_name)
             self.save_state()
+            for tid, prev_outs in dirty_prev_outputs.items():
+                if stage_name == "03_qc":
+                    self._archive_qc_artifacts(remaining[tid], prev_outs)
+                elif remaining[tid]["backend"] == "external_handoff":
+                    _archive_file(self.run_dir / stage_name / f"{tid}_DONE.json", self.run_dir / stage_name)
 
         # Pre-check already-done tasks (excluding dirty tasks and their dependents)
         self._last_stage_ran_any = False
@@ -2270,25 +2298,86 @@ class CampaignRunner:
         return list(dict.fromkeys(paths))
 
     def _archive_qc_artifacts(self, qc_task: Dict[str, Any], previous_outputs: List[str]) -> None:
-        """Move a QC task's old DONE marker and audit files (inside or outside 03_qc/) to 03_qc/.stale/."""
+        """Move a QC task's old DONE marker and audit files to 03_qc/.stale/.
+
+        Inside 03_qc/, archives both declared outputs and previously reported outputs.
+        Outside 03_qc/, archives ONLY files explicitly declared on the QC task in spec.json,
+        and NEVER moves anything inside raw_data_paths/raw_inputs or any Stage 1/2 output.
+        """
         qc_dir = self.run_dir / "03_qc"
+        qc_root = qc_dir.resolve()
+        proj_root = Path(self.spec["project_dir"]).resolve()
         proj_vars = {"project_dir": self.spec["project_dir"]}
-        raw_protected: set[Path] = set()
-        for rp in self.spec.get("raw_data_paths", []):
-            p_raw = Path(safe_substitute(str(rp), proj_vars)).expanduser()
+
+        raw_protected: List[Path] = []
+        raw_sources: List[str] = list(self.spec.get("raw_data_paths") or [])
+        for st_name in STAGES_ORDER:
+            for t in self.spec.get("stages", {}).get(st_name, []):
+                raw_sources.extend(str(x) for x in (t.get("raw_inputs") or []))
+        for rp in raw_sources:
+            rp_sub = safe_substitute(str(rp), proj_vars)
+            if "{" in rp_sub:
+                continue
+            p_raw = Path(rp_sub).expanduser()
             if not p_raw.is_absolute():
-                p_raw = Path(self.spec["project_dir"]) / p_raw
-            raw_protected.add(p_raw.resolve())
+                p_raw = proj_root / p_raw
+            try:
+                raw_protected.append(p_raw.resolve())
+            except OSError:
+                pass
+
+        upstream_protected: set[Path] = set()
+        for up_stage in ("01_plan", "02_scientists"):
+            for ut in self.spec.get("stages", {}).get(up_stage, []):
+                for p_up in self._declared_artifact_paths(ut):
+                    try:
+                        upstream_protected.add(p_up.resolve())
+                    except OSError:
+                        pass
+                for p_s in self.state.get("tasks", {}).get(ut["task_id"], {}).get("output_files", []):
+                    try:
+                        upstream_protected.add(Path(p_s).resolve())
+                    except OSError:
+                        pass
+
+        def _is_protected(cand: Path) -> bool:
+            try:
+                rp = cand.resolve()
+            except OSError:
+                return False
+            if rp in upstream_protected:
+                return True
+            for raw_p in raw_protected:
+                if rp == raw_p or raw_p in rp.parents:
+                    return True
+            return False
+
         _archive_file(qc_dir / f"{qc_task['task_id']}_DONE.json", qc_dir)
-        candidates = self._declared_artifact_paths(qc_task) + [Path(x) for x in previous_outputs]
+        declared_paths = self._declared_artifact_paths(qc_task)
+        declared_resolved = set()
+        for p in declared_paths:
+            try:
+                declared_resolved.add(p.resolve())
+            except OSError:
+                pass
+
+        candidates = declared_paths + [Path(x) for x in previous_outputs]
         for p in dict.fromkeys(candidates):
             if p.name == "qc_summary.json" or p.name.startswith("qc_feedback_round_"):
                 continue
             try:
-                if p.resolve() in raw_protected:
-                    continue
+                rp = p.resolve()
             except OSError:
-                pass
+                continue
+            try:
+                rp.relative_to(qc_root)
+                in_qc_dir = True
+            except ValueError:
+                in_qc_dir = False
+            if not in_qc_dir and rp not in declared_resolved:
+                continue
+            if _is_protected(rp):
+                continue
             _archive_file(p, qc_dir)
 
     def _aggregate_qc_summary(self) -> None:
@@ -2465,7 +2554,11 @@ class CampaignRunner:
                         continue
                     except ValueError:
                         pass
-                    ext_target = round_dir / "external_outputs" / st_name / tid / p.name
+                    try:
+                        rel_ext = p.resolve().relative_to(Path(self.spec["project_dir"]).resolve())
+                    except ValueError:
+                        rel_ext = Path(f"{hashlib.sha256(str(p.resolve()).encode('utf-8')).hexdigest()[:8]}_{p.name}")
+                    ext_target = round_dir / "external_outputs" / st_name / tid / rel_ext
                     ext_target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(str(p), str(ext_target))
 
@@ -2700,7 +2793,7 @@ class CampaignRunner:
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
-        if hasattr(signal, "SIGHUP"):
+        if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
             signal.signal(signal.SIGHUP, self._handle_signal)
         self._quota_paused = False
 
@@ -2914,41 +3007,91 @@ def spawn_tmux_runner(run_dir: Path, job_id: str, resume: bool = False) -> str:
     return session_name
 
 
-def _parse_version_tuple(ver: str) -> Tuple[int, ...]:
-    nums = re.findall(r"\d+", ver)
-    return tuple(int(n) for n in nums) if nums else (0,)
+def _parse_pep440_key(ver: str) -> Tuple[Tuple[int, ...], int, int]:
+    """Parse a PEP 440-style version into (release_nums, stage_rank, stage_num).
+
+    stage_rank ordering: dev=0 < a/alpha=1 < b/beta=2 < rc/c=3 < final=4 < post=5.
+    """
+    s = ver.strip().lower().split("+", 1)[0]
+    m = re.match(
+        r"^(?:(\d+)!)?(\d+(?:\.\d+)*)(?:[._-]?(dev|a|alpha|b|beta|rc|c|post)[._-]?(\d*))?",
+        s,
+    )
+    if not m:
+        nums = re.findall(r"\d+", s)
+        return (tuple(int(n) for n in nums) if nums else (0,), 4, 0)
+    rel = tuple(int(x) for x in m.group(2).split("."))
+    tag = m.group(3)
+    num = int(m.group(4)) if m.group(4) else 0
+    if not tag:
+        rank = 4
+    elif tag == "dev":
+        rank = 0
+    elif tag in ("a", "alpha"):
+        rank = 1
+    elif tag in ("b", "beta"):
+        rank = 2
+    elif tag in ("rc", "c"):
+        rank = 3
+    else:
+        rank = 5
+    return (rel, rank, num)
+
+
+def _cmp_pep440(a_ver: str, b_ver: str) -> int:
+    ar, a_rank, a_num = _parse_pep440_key(a_ver)
+    br, b_rank, b_num = _parse_pep440_key(b_ver)
+    n = max(len(ar), len(br))
+    ka = (ar + (0,) * (n - len(ar)), a_rank, a_num)
+    kb = (br + (0,) * (n - len(br)), b_rank, b_num)
+    return -1 if ka < kb else (1 if ka > kb else 0)
 
 
 def _version_satisfies(installed_ver: str, constraint_str: str) -> bool:
     if not constraint_str.strip():
         return True
-    iv = _parse_version_tuple(installed_ver)
+    iv_rel, _, _ = _parse_pep440_key(installed_ver)
     for clause in constraint_str.split(","):
         clause = clause.strip()
         if not clause:
             continue
-        m = re.match(r"^(==|!=|>=|<=|>|<|~=)\s*([0-9][0-9A-Za-z._-]*)$", clause)
+        m = re.match(r"^(===|==|!=|>=|<=|>|<|~=)\s*([0-9][0-9A-Za-z._*+-]*)$", clause)
         if not m:
-            continue
+            return False
         op, req_s = m.group(1), m.group(2)
-        rv = _parse_version_tuple(req_s)
-        n = max(len(iv), len(rv))
-        a = iv + (0,) * (n - len(iv))
-        b = rv + (0,) * (n - len(rv))
-        if op == "==" and a != b:
+        if op == "===":
+            if installed_ver.strip() != req_s:
+                return False
+            continue
+        if req_s.endswith(".*"):
+            if op not in ("==", "!="):
+                return False
+            prefix = tuple(int(x) for x in req_s[:-2].split(".") if x.isdigit())
+            matched = len(prefix) > 0 and iv_rel[: len(prefix)] == prefix
+            if op == "==" and not matched:
+                return False
+            if op == "!=" and matched:
+                return False
+            continue
+        cmp_val = _cmp_pep440(installed_ver, req_s)
+        if op == "==" and cmp_val != 0:
             return False
-        if op == "!=" and a == b:
+        if op == "!=" and cmp_val == 0:
             return False
-        if op == ">=" and a < b:
+        if op == ">=" and cmp_val < 0:
             return False
-        if op == "<=" and a > b:
+        if op == "<=" and cmp_val > 0:
             return False
-        if op == ">" and a <= b:
+        if op == ">" and cmp_val <= 0:
             return False
-        if op == "<" and a >= b:
+        if op == "<" and cmp_val >= 0:
             return False
-        if op == "~=" and (a < b or (len(rv) >= 2 and iv[: len(rv) - 1] != rv[: len(rv) - 1])):
-            return False
+        if op == "~=":
+            rv_rel, _, _ = _parse_pep440_key(req_s)
+            if cmp_val < 0:
+                return False
+            if len(rv_rel) >= 2 and iv_rel[: len(rv_rel) - 1] != rv_rel[: len(rv_rel) - 1]:
+                return False
     return True
 
 
@@ -3505,7 +3648,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     is_fg = state.get("tmux_session") == "foreground"
     tmux_alive = False if is_fg else tmux_session_exists(state["tmux_session"])
     orch_pid = state.get("orchestrator_pid")
-    orch_alive = is_pid_alive(orch_pid)
+    orch_alive = _is_verified_pid_alive(
+        orch_pid,
+        state.get("orchestrator_pid_starttime"),
+        state.get("orchestrator_boot_id"),
+    )
     telemetry = get_system_telemetry()
 
     # Identify active or most recently modified log file
@@ -3574,7 +3721,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_resume(args: argparse.Namespace) -> int:
     run_dir = locate_run_dir(args.job_id, args.project_dir)
-    spec = read_json(run_dir / "spec.json")
+    spec = normalize_spec(read_json(run_dir / "spec.json"))
     state = read_json(run_dir / "state.json")
     _sync_spec_tasks_to_state(spec, state, run_dir)
     session_name = state["tmux_session"]
@@ -3593,23 +3740,17 @@ def cmd_resume(args: argparse.Namespace) -> int:
         }
     if session_name == "foreground":
         orch_pid = state.get("orchestrator_pid")
-        orch_start = state.get("orchestrator_pid_starttime")
-        orch_boot = state.get("orchestrator_boot_id")
-        cur_boot = _get_boot_id()
-        if orch_pid and is_pid_alive(orch_pid):
-            boot_ok = (not cur_boot) or (not orch_boot) or (orch_boot == cur_boot)
-            if os.name == "posix":
-                cur_start = _get_pid_starttime(orch_pid)
-                start_ok = bool(orch_start) and bool(cur_start) and (cur_start == orch_start)
-            else:
-                start_ok = True
-            if boot_ok and start_ok and not args.force:
-                print(
-                    f"Campaign '{args.job_id}' is already running in foreground (PID={orch_pid}). "
-                    "Use `status` or pass --force.",
-                    file=sys.stderr,
-                )
-                return 1
+        if _is_verified_pid_alive(
+            orch_pid,
+            state.get("orchestrator_pid_starttime"),
+            state.get("orchestrator_boot_id"),
+        ) and not args.force:
+            print(
+                f"Campaign '{args.job_id}' is already running in foreground (PID={orch_pid}). "
+                "Use `status` or pass --force.",
+                file=sys.stderr,
+            )
+            return 1
     elif tmux_session_exists(session_name):
         if not args.force:
             print(f"Campaign '{args.job_id}' is already running in tmux session '{session_name}'. Use `status` or pass --force.", file=sys.stderr)
@@ -3785,21 +3926,13 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         orch_pid = state.get("orchestrator_pid")
         orch_start = state.get("orchestrator_pid_starttime")
         orch_boot = state.get("orchestrator_boot_id")
-        cur_boot = _get_boot_id()
         orch_signalled = False
-        if orch_pid and is_pid_alive(orch_pid):
-            boot_ok = (not cur_boot) or (not orch_boot) or (orch_boot == cur_boot)
-            if os.name == "posix":
-                cur_start = _get_pid_starttime(orch_pid)
-                start_ok = bool(orch_start) and bool(cur_start) and (cur_start == orch_start)
-            else:
-                start_ok = True
-            if boot_ok and start_ok:
-                try:
-                    os.kill(orch_pid, signal.SIGTERM)
-                    orch_signalled = True
-                except Exception:
-                    pass
+        if _is_verified_pid_alive(orch_pid, orch_start, orch_boot):
+            try:
+                os.kill(orch_pid, signal.SIGTERM)
+                orch_signalled = True
+            except Exception:
+                pass
 
         # Terminate verified worker process groups (with boot_id + proc_token guard), then orchestrator, then tmux
         for t in state["tasks"].values():
@@ -3878,14 +4011,18 @@ def cmd_list(_args: argparse.Namespace) -> int:
             status = st.get("status", "?")
             stage = st.get("current_stage") or "-"
             orch_pid = st.get("orchestrator_pid")
+            orch_start = st.get("orchestrator_pid_starttime")
+            orch_boot = st.get("orchestrator_boot_id")
             session_mode = st.get("tmux_session", meta["tmux_session"])
         else:
             status = "missing"
             stage = "-"
             orch_pid = None
+            orch_start = None
+            orch_boot = None
             session_mode = meta["tmux_session"]
         if session_mode == "foreground":
-            alive = "FG-RUN" if is_pid_alive(orch_pid) else "fg"
+            alive = "FG-RUN" if _is_verified_pid_alive(orch_pid, orch_start, orch_boot) else "fg"
         else:
             alive = "ALIVE" if tmux_session_exists(session_mode) else "stopped"
         print(f"{job_id:<38} {status:<12} {alive:<8} {stage:<14} {meta['project_dir']}")

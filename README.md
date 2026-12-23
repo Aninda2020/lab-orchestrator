@@ -344,7 +344,7 @@ By default (`"enforce_cross_model_qc": true`), `lab-orchestrator` records each t
 
 By default (`"max_iterations": 1`), any Stage 3 QC issue stops immediately at `qc_blocked`. To allow bounded automated revision before stopping, set `"max_iterations": 2` (up to `10`) in `spec.json`:
 
-1. When Stage 3 blocks on round `k`, `lab-orchestrator` archives `02_scientists/` and `03_qc/` into `rounds/round_0k/` and writes `03_qc/qc_feedback_round_0k.json`.
+1. When Stage 3 blocks on round `k`, `lab-orchestrator` archives `02_scientists/` and `03_qc/` into `rounds/round_0k/` (with any project-folder outputs preserved under `rounds/round_0k/external_outputs/`) and writes `03_qc/qc_feedback_round_0k.json`.
 2. Flagged Stage 2 tasks re-run with the QC feedback file path injected into `{qc_feedback_file}` (explicitly noting that well-supported negative or null findings are valid `supported` outcomes).
 3. Stage 3 re-audits from scratch. If the exact same blocking issues repeat across consecutive rounds (stagnation) or `max_iterations` is reached, the campaign halts at `qc_blocked` (exit code `3`).
 

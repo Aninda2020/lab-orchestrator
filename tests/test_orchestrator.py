@@ -1734,6 +1734,122 @@ class TestV020Features(unittest.TestCase):
         flagged = runner_b._select_flagged_stage2_tasks([{"task_id": "q", "reason": "verdict=unsupported", "claim": "fit2 slope wrong"}])
         self.assertEqual(flagged, {"fit2"})
 
+    def test_rawmove_guard_and_external_outputs_no_collision(self) -> None:
+        proj = self.root / "rm_proj"
+        (proj / "data").mkdir(parents=True)
+        (proj / "a").mkdir(parents=True)
+        (proj / "b").mkdir(parents=True)
+        raw_file = proj / "data" / "x.tsv"
+        raw_file.write_text("raw", encoding="utf-8")
+        stage2_out = proj / "stage2_result.txt"
+        stage2_out.write_text("s2", encoding="utf-8")
+        unlisted_proj = proj / "notes.txt"
+        unlisted_proj.write_text("keep", encoding="utf-8")
+        (proj / "a" / "r.txt").write_text("A1", encoding="utf-8")
+        (proj / "b" / "r.txt").write_text("B1", encoding="utf-8")
+
+        run_dir = proj / "_orchestration" / "rm_job"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        decl_qc = proj / "decl_audit.json"
+        decl_qc.write_text("{}", encoding="utf-8")
+        in_qc = run_dir / "03_qc" / "qa.json"
+        in_qc.write_text("{}", encoding="utf-8")
+
+        spec = core.normalize_spec({
+            "campaign_name": "rm_job",
+            "project_dir": str(proj),
+            "raw_data_paths": [str(proj / "data")],
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s",
+                    "backend": "shell",
+                    "command": ["true"],
+                    "output_files": [str(stage2_out), str(proj / "a" / "r.txt"), str(proj / "b" / "r.txt")],
+                }],
+                "03_qc": [{
+                    "task_id": "qa",
+                    "backend": "external_handoff",
+                    "prompt": "audit",
+                    "expected_outputs": [str(decl_qc), str(raw_file)],
+                }],
+            },
+        })
+        state = core.make_initial_state(spec, "rm_job", run_dir, "foreground")
+        core.atomic_write_json(run_dir / "spec.json", spec)
+        core.atomic_write_json(run_dir / "state.json", state)
+        runner = core.CampaignRunner(run_dir)
+
+        # Archiving round preserves both a/r.txt and b/r.txt without filename collision
+        runner._archive_iteration_round(1, [{"task_id": "qa", "reason": "verdict=unsupported", "claim": "c"}])
+        ext_root = run_dir / "rounds" / "round_01" / "external_outputs" / "02_scientists" / "s"
+        self.assertEqual((ext_root / "a" / "r.txt").read_text(encoding="utf-8"), "A1")
+        self.assertEqual((ext_root / "b" / "r.txt").read_text(encoding="utf-8"), "B1")
+
+        # _archive_qc_artifacts moves in-03_qc audit and declared external audit, NEVER raw/stage2/unlisted project files
+        runner._archive_qc_artifacts(
+            spec["stages"]["03_qc"][0],
+            [str(in_qc), str(raw_file), str(stage2_out), str(unlisted_proj)],
+        )
+        self.assertFalse(in_qc.exists())
+        self.assertFalse(decl_qc.exists())
+        self.assertTrue(raw_file.exists(), "file inside raw_data_paths directory must never be moved")
+        self.assertTrue(stage2_out.exists(), "Stage 2 output must never be moved by QC archiving")
+        self.assertTrue(unlisted_proj.exists(), "undeclared project file in DONE.json must never be moved")
+
+    def test_plain_added_auditor_and_family_labels_and_pep440(self) -> None:
+        # Family label recognition (including CamelCase & neon-xhigh)
+        for label, expected in (
+            ("ClaudeScience", "claude"),
+            ("claude3", "claude"),
+            ("claude_science", "claude"),
+            ("GeminiCLI", "gemini"),
+            ("neon-xhigh", "gemini"),
+            ("Claude and Gemini", "external"),
+            ("Review tool", "review tool"),
+        ):
+            self.assertEqual(core._normalize_family(label), expected)
+        self.assertEqual(
+            core._infer_model_family("03_qc", {"task_id": "q", "backend": "external_handoff", "target_app": "ClaudeScience"}, {}),
+            "claude",
+        )
+        self.assertEqual(
+            core._infer_model_family("03_qc", {"task_id": "q", "backend": "external_handoff", "target_app": "GeminiCLI"}, {}),
+            "gemini",
+        )
+
+        # PEP 440 version comparison edge cases
+        self.assertFalse(core._version_satisfies("2.0rc1", ">=2.0"))
+        self.assertTrue(core._version_satisfies("1.26.0", "==1.26"))
+        self.assertFalse(core._version_satisfies("1.5.0", "~=1.4.2"))
+        self.assertTrue(core._version_satisfies("1.9", "~=1.4"))
+        self.assertFalse(core._version_satisfies("2.0", "=1.0"))
+        self.assertFalse(core._version_satisfies("1.0.0", "===999"))
+        self.assertFalse(core._version_satisfies("1.9.0", "==1.2.*"))
+        self.assertTrue(core._version_satisfies("1.2.7", "==1.2.*"))
+        self.assertTrue(core._version_satisfies("1.27", "<2,>=1.26"))
+
+        # Hand-added minimal auditor in run_dir/spec.json (no 'stage' or 'depends_on') normalizes cleanly on resume
+        run_dir = self.root / "_orchestration" / "plain_aud"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        spec = core.normalize_spec({
+            "campaign_name": "plain_aud",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{"task_id": "s", "backend": "shell", "command": [sys.executable, "-c", "import sys; open(sys.argv[1],'w').write('ok')", "{output_file}"], "output_file": "02_scientists/s.txt"}],
+                "03_qc": [{"task_id": "q1", "backend": "shell", "command": [sys.executable, "-c", "import json,sys; open(sys.argv[1],'w').write(json.dumps({'audited_tasks':['s'],'overall_status':'pass','claims':[{'claim':'c','verdict':'supported'}]}))", "{output_file}"], "output_file": "03_qc/q1.json"}],
+            },
+        })
+        state = core.make_initial_state(spec, "plain_aud", run_dir, "foreground")
+        # Append a minimal hand-written task without 'stage' or 'depends_on'
+        spec["stages"]["03_qc"].append({"task_id": "q2", "backend": "shell", "command": [sys.executable, "-c", "import json,sys; open(sys.argv[1],'w').write(json.dumps({'audited_tasks':['s'],'overall_status':'pass','claims':[{'claim':'c2','verdict':'supported'}]}))", "{output_file}"], "output_file": "03_qc/q2.json"})
+        core.atomic_write_json(run_dir / "spec.json", spec)
+        core.atomic_write_json(run_dir / "state.json", state)
+        rc = core.CampaignRunner(run_dir, resume=True).run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(core.read_json(run_dir / "state.json")["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()
