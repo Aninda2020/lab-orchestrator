@@ -36,7 +36,7 @@ import traceback
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     import fcntl  # type: ignore[attr-defined]
@@ -317,7 +317,18 @@ def human_duration(start_ts: Optional[str], end_ts: Optional[str]) -> str:
     return f"{delta // 86400}d{(delta % 86400) // 3600:02d}h"
 
 
-def atomic_write_text(path: Path, content: str, win_retry_sec: float = 5.0) -> None:
+def atomic_write_text(
+    path: Path,
+    content: str,
+    win_retry_sec: float = 5.0,
+    abort_check: Optional[Callable[[], bool]] = None,
+    on_wait: Optional[Callable[[], None]] = None,
+) -> None:
+    """Write `content` atomically. On Windows, retry a locked destination for up to `win_retry_sec`.
+
+    If `abort_check()` becomes true while waiting (for example after Ctrl+C or `cancel`), the remaining
+    wait is shortened to about 2 seconds so a stop request is never held up by a long file lock.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -329,11 +340,24 @@ def atomic_write_text(path: Path, content: str, win_retry_sec: float = 5.0) -> N
     except PermissionError:
         if os.name == "nt":
             replaced = False
+            if on_wait is not None:
+                try:
+                    on_wait()
+                except Exception:
+                    pass
             deadline = time.monotonic() + max(0.2, float(win_retry_sec))
+            aborting = False
             attempt = 0
             while time.monotonic() < deadline:
                 attempt += 1
                 time.sleep(min(0.15, 0.02 * attempt))
+                if not aborting and abort_check is not None:
+                    try:
+                        aborting = bool(abort_check())
+                    except Exception:
+                        aborting = False
+                    if aborting:
+                        deadline = min(deadline, time.monotonic() + 2.0)
                 try:
                     os.replace(tmp_name, path)
                     replaced = True
@@ -598,6 +622,29 @@ def safe_powershell_substitute(template: str, variables: Dict[str, str]) -> str:
     def at_line_start(i: int) -> bool:
         return i == 0 or template[i - 1] == "\n"
 
+    def is_here_start(i: int) -> bool:
+        # `@'` or `@"` followed only by spaces/tabs before the end of the line
+        if template[i] != "@" or i + 1 >= n:
+            return False
+        if template[i + 1] not in _PS_SINGLE_QUOTES and template[i + 1] not in _PS_DOUBLE_QUOTES:
+            return False
+        k = i + 2
+        while k < n and template[k] in (" ", "\t", "\r"):
+            k += 1
+        return k < n and template[k] == "\n"
+
+    def unescape_sq_inner(text: str) -> str:
+        out_c: List[str] = []
+        k = 0
+        while k < len(text):
+            if text[k] in _PS_SINGLE_QUOTES and k + 1 < len(text) and text[k + 1] in _PS_SINGLE_QUOTES:
+                out_c.append(text[k])
+                k += 2
+                continue
+            out_c.append(text[k])
+            k += 1
+        return "".join(out_c)
+
     def parse_here(i: int) -> Tuple[str, int]:
         # template[i] == "@" followed by a quote char, optional spaces/tabs, then a newline
         q = template[i + 1]
@@ -692,17 +739,35 @@ def safe_powershell_substitute(template: str, variables: Dict[str, str]) -> str:
         return "".join(out), n
 
     def parse_word(i: int) -> Tuple[str, int]:
-        # Segments: ("lit", text) literal source chars, ("ph", key) placeholder, ("sub", text) $(...) / ${...}
+        # Segments: ("lit", text) bare source chars, ("ph", key) placeholder, ("sub", text) $(...) / ${...},
+        # ("sqtext", text) literal text of an adjacent '...' string, ("dqraw", text) inner source of an adjacent "..." string
         segs: List[Tuple[str, str]] = []
         j = i
         while j < n:
             ch = template[j]
+            if is_here_start(j):
+                break
             if ch == "{":
                 ph = ph_at(j)
                 if not ph:
                     break
                 segs.append(("ph", ph[0]))
                 j = ph[1]
+                continue
+            if ch in _PS_SINGLE_QUOTES or ch in _PS_DOUBLE_QUOTES:
+                # A quoted string glued to a word that holds a placeholder is part of the same argument
+                # (e.g. {run_dir}'/my file'). Keep `{x}+'y'` as expression-mode concatenation instead.
+                if not any(s[0] == "ph" for s in segs) or (segs and segs[-1] == ("lit", "+")):
+                    break
+                if ch in _PS_SINGLE_QUOTES:
+                    raw, k = parse_sq(j)
+                    closed = len(raw) > 1 and raw[-1] in _PS_SINGLE_QUOTES
+                    segs.append(("sqtext", unescape_sq_inner(raw[1:-1] if closed else raw[1:])))
+                else:
+                    raw, k = parse_dq(j)
+                    closed = len(raw) > 1 and raw[-1] in _PS_DOUBLE_QUOTES
+                    segs.append(("dqraw", raw[1:-1] if closed else raw[1:]))
+                j = k
                 continue
             if ch in _PS_WORD_SEPS:
                 break
@@ -742,11 +807,21 @@ def safe_powershell_substitute(template: str, variables: Dict[str, str]) -> str:
             trailing = "+"
             rest = rest[:-1]
         needs_expansion = any(
-            kind == "sub" or (kind == "lit" and ("$" in text or "`" in text)) for kind, text in rest
+            kind in ("sub", "dqraw") or (kind == "lit" and ("$" in text or "`" in text)) for kind, text in rest
         )
-        if needs_expansion:
-            body = "".join(_ps_escape_double(variables[t]) if k == "ph" else t for k, t in rest)
-            return prefix + '"' + body + '"' + trailing, j
+        # Never let our quotes fuse with a string that closes right before this word ('a''b' or "a""b").
+        prev = template[i - 1] if (i > 0 and not prefix) else ""
+        use_double = needs_expansion or prev in _PS_SINGLE_QUOTES
+        if use_double:
+            parts: List[str] = []
+            for kind, text in rest:
+                if kind == "ph":
+                    parts.append(_ps_escape_double(variables[text]))
+                elif kind == "sqtext":
+                    parts.append(_ps_escape_double(text))
+                else:
+                    parts.append(text)
+            return prefix + '"' + "".join(parts) + '"' + trailing, j
         body = "".join(_ps_escape_single(variables[t] if k == "ph" else t) for k, t in rest)
         return prefix + "'" + body + "'" + trailing, j
 
@@ -759,14 +834,10 @@ def safe_powershell_substitute(template: str, variables: Dict[str, str]) -> str:
             if until_paren and ch == ")" and depth == 0:
                 return "".join(out), j
             # Here-strings @' ... '@ and @" ... "@
-            if ch == "@" and j + 1 < n and (template[j + 1] in _PS_SINGLE_QUOTES or template[j + 1] in _PS_DOUBLE_QUOTES):
-                k = j + 2
-                while k < n and template[k] in (" ", "\t", "\r"):
-                    k += 1
-                if k < n and template[k] == "\n":
-                    seg, j = parse_here(j)
-                    out.append(seg)
-                    continue
+            if is_here_start(j):
+                seg, j = parse_here(j)
+                out.append(seg)
+                continue
             # Block comment <# ... #>
             if ch == "<" and j + 1 < n and template[j + 1] == "#":
                 end_blk = template.find("#>", j + 2)
@@ -843,19 +914,31 @@ def _resolve_windows_cmd_shim(exe_path: str) -> Optional[List[str]]:
         text = p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    target_re = re.compile(
-        r'"%(?:dp0%|~dp0)[\\/]([^"\r\n]+?\.(?:exe|js|mjs|cjs))"',
+    # Accept only the two launch-line shapes that npm's cmd-shim writes:
+    #   "%dp0%\path\tool.exe"   %*
+    #   [endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ] "%_prog%"|"%dp0%\node.exe"|node  "%dp0%\path\cli.js" %*
+    dp0 = r'%(?:dp0%|~dp0)[\\/]'
+    exe_line_re = re.compile(
+        r'^\s*@?"' + dp0 + r'([^"\r\n]+?\.exe)"\s+%\*\s*$',
         flags=re.IGNORECASE,
     )
+    node_line_re = re.compile(
+        r'^\s*(?:endLocal\s*&\s*goto\s+#_undefined_#\s+2>NUL\s*\|\|\s*title\s+%COMSPEC%\s*&\s*)?@?'
+        r'(?:"%_prog%"|"' + dp0 + r'node\.exe"|node)\s+"' + dp0 + r'([^"\r\n]+?\.(?:js|mjs|cjs))"\s+%\*\s*$',
+        flags=re.IGNORECASE,
+    )
+    comment_re = re.compile(r"^\s*@?(?:rem(?:\s|$)|::)", flags=re.IGNORECASE)
     candidates: List[str] = []
     for line in text.splitlines():
-        if "%*" not in line:
+        if "%*" not in line or comment_re.match(line):
             continue
-        for m in target_re.finditer(line):
-            rel_raw = m.group(1)
-            if Path(rel_raw.replace("\\", "/")).name.lower() == "node.exe":
-                continue
-            candidates.append(rel_raw)
+        m_line = exe_line_re.match(line) or node_line_re.match(line)
+        if not m_line:
+            return None  # an unrecognised launch line: refuse rather than guess
+        rel_raw = m_line.group(1)
+        if Path(rel_raw.replace("\\", "/")).name.lower() == "node.exe":
+            return None
+        candidates.append(rel_raw)
     if len(set(candidates)) != 1:
         return None
     rel = candidates[0].replace("\\", os.sep).replace("/", os.sep)
@@ -2208,12 +2291,33 @@ class CampaignRunner:
                 fh.flush()
 
     def _persist_state_locked(self, win_retry_sec: float) -> None:
-        """Write state.json (caller holds self.lock). On Windows, wait up to `win_retry_sec` for transient locks."""
+        """Write state.json (caller holds self.lock). On Windows, wait up to `win_retry_sec` for transient locks,
+        but only about 2 more seconds once a stop (Ctrl+C, SIGTERM, or `cancel`) has been requested."""
+
+        def _note_wait() -> None:
+            # Caller already holds self.lock, so append to the log directly (self.log would deadlock).
+            if win_retry_sec <= HEARTBEAT_WIN_RETRY_SEC:
+                return
+            try:
+                self.orch_log.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.orch_log, "a", encoding="utf-8") as fh:
+                    fh.write(
+                        f"[{utc_now_iso()}] WARNING: state.json is locked by another program; "
+                        f"waiting up to {int(win_retry_sec)} s to save progress.\n"
+                    )
+            except OSError:
+                pass
+
         atomic_write_text(
             self.state_path,
             json.dumps(self.state, indent=2, sort_keys=False) + "\n",
             win_retry_sec=win_retry_sec,
+            abort_check=self._stop_requested,
+            on_wait=_note_wait,
         )
+
+    def _stop_requested(self) -> bool:
+        return self.stop_event.is_set() or (self.run_dir / ".cancelling").exists()
 
     def save_state(self) -> None:
         with self.lock:
@@ -2843,11 +2947,18 @@ class CampaignRunner:
                 cmd = [sh_exe, "-lc", safe_shell_substitute(str(raw_cmd), base_vars)]
             else:
                 ps_body = safe_powershell_substitute(str(raw_cmd), base_vars)
+                # Exit with the last native program's code. Windows PowerShell 5.1 sets $? to False when a
+                # native program that exited 0 wrote to a redirected stderr (`2>`, `2>&1`); treat that as success.
                 ps_wrapped = (
                     "$global:LASTEXITCODE = 0\n"
                     f"{ps_body}\n"
                     "$__lo_ok = $?\n"
-                    "if (-not $__lo_ok) { if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }\n"
+                    "$__lo_lec = $LASTEXITCODE\n"
+                    "if (-not $__lo_ok) {\n"
+                    "  if ($__lo_lec -is [int] -and $__lo_lec -ne 0) { exit $__lo_lec }\n"
+                    "  if ($__lo_lec -eq 0 -and $Error.Count -gt 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') { exit 0 }\n"
+                    "  exit 1\n"
+                    "}\n"
                     "exit 0"
                 )
                 cmd = [sh_exe, "-NoProfile", "-NonInteractive", "-Command", ps_wrapped]
@@ -3931,7 +4042,7 @@ class CampaignRunner:
                 self.save_state()
             except Exception:
                 pass
-            return 1
+            return 130 if self._stop_requested() else 1
 
 
 # ------------------------------------------------------------------------------

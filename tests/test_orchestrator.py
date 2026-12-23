@@ -1900,6 +1900,14 @@ class TestV020Features(unittest.TestCase):
             ("@{a={output_file}}", r"@{a='C:\a b\o.txt'}"),
             ("tool {run_dir}`\n  --x", "tool 'C:\\r'`\n  --x"),
             ("cat {run_dir}/x.json", r"cat 'C:\r/x.json'"),
+            ("tool {run_dir}'/my file'", r"tool 'C:\r/my file'"),
+            ('tool {run_dir}"/my file"', r'tool "C:\r/my file"'),
+            ("tool {run_dir}'it''s'", r"tool 'C:\rit''s'"),
+            ('tool {run_dir}"/$n"', r'tool "C:\r/$n"'),
+            ("tool 'a'{run_dir}", "tool 'a'\"C:\\r\""),
+            ('tool "a"{run_dir}', "tool \"a\"'C:\\r'"),
+            ("$x=@'\nit's {run_dir}\n'@", "$x=@'\nit's C:\\r\n'@"),
+            ('$x=@"\nit\'s {run_dir}\n"@', '$x=@"\nit\'s C:\\r\n"@'),
         ]
         for tmpl, expected in ps_cases:
             self.assertEqual(core.safe_powershell_substitute(tmpl, ps_v), expected, tmpl)
@@ -1947,6 +1955,26 @@ class TestV020Features(unittest.TestCase):
         self.assertIsNone(core._resolve_windows_cmd_shim(str(shim_root / "evil.cmd")))
         (shim_root / "plain.cmd").write_text("@echo off\r\necho %*\r\n", encoding="utf-8")
         self.assertIsNone(core._resolve_windows_cmd_shim(str(shim_root / "plain.cmd")))
+        # Unusual launch lines are refused instead of being unwrapped wrongly
+        (shim_root / "rt.exe").write_bytes(b"MZ")
+        (shim_root / "cli.ts").write_text("x", encoding="utf-8")
+        (shim_root / "cli.js").write_text("x", encoding="utf-8")
+        for line in (
+            '"%~dp0\\rt.exe" run "%~dp0\\cli.ts" %*',
+            '@"%~dp0\\rt.exe" "%~dp0\\cli.py" %*',
+            '"%dp0%\\rt.exe" --profile lab %*',
+            'node --max-old-space-size=8192 "%dp0%\\cli.js" %*',
+            '"%dp0%\\rt.exe" "%dp0%\\cli.js" %*',
+            '"%~dp0\\..\\x\\rt.exe" %*',
+            'REM "%dp0%\\rt.exe" %*',
+            ':: "%dp0%\\rt.exe" %*',
+        ):
+            odd = shim_root / "odd.cmd"
+            odd.write_text("@ECHO off\r\n" + line + "\r\n", encoding="utf-8")
+            self.assertIsNone(core._resolve_windows_cmd_shim(str(odd)), line)
+        # A commented-out line next to a valid launch line is ignored, not used
+        odd.write_text('@ECHO off\r\nREM "%dp0%\\cli.js" %*\r\n"%dp0%\\rt.exe" %*\r\n', encoding="utf-8")
+        self.assertEqual([Path(x).name for x in core._resolve_windows_cmd_shim(str(odd))], ["rt.exe"])
 
         # Test PowerShell adjacent-token quoting & Unicode smart quotes (cross-platform pure function)
         self.assertEqual(
@@ -2684,6 +2712,9 @@ class TestWindowsNative(unittest.TestCase):
             ("$s = @\"\np={run_dir}\n\"@\n& $py $dump $log $s", ["p=" + R]),
             ("$s = @'\np={run_dir}\n'@\n& $py $dump $log $s", ["p=" + R]),
             ("Set-Content -LiteralPath:{output_file} -Value 'v'; & $py $dump $log (Get-Content -LiteralPath {output_file})", ["v"]),
+            ("& $py $dump $log {run_dir}'/my file'", [R + "/my file"]),
+            ('& $py $dump $log {run_dir}"/my file"', [R + "/my file"]),
+            ("$x=@'\nit's {run_dir}\n'@\n& $py $dump $log $x", ["it's " + R]),
         ]
         failures = []
         for idx, (tmpl, expected) in enumerate(cases):
@@ -2747,6 +2778,94 @@ class TestWindowsNative(unittest.TestCase):
                 for pid in (child, worker):
                     if core.is_pid_alive(pid):
                         core._win_terminate_pid(pid)
+    def test_windows_powershell_stderr_redirect_and_ctrl_c_during_lock(self) -> None:
+        # 1. A native program that exits 0 but writes to a redirected stderr counts as success
+        #    (Windows PowerShell 5.1 sets $? to False in this case). Real failures still fail.
+        spec_err = self.root / "ps_err.json"
+        spec_err.write_text(json.dumps({
+            "campaign_name": "ps_err",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [
+                    {
+                        "task_id": "redir_ok",
+                        "backend": "shell",
+                        "shell": "powershell",
+                        "command": f"& '{sys.executable}' -c \"import sys; sys.stderr.write('warn'); open(sys.argv[1],'w').write('ok')\" {{output_file}} 2> {{run_dir}}/err.txt",
+                        "output_file": "02_scientists/redir_ok.txt",
+                    },
+                    {
+                        "task_id": "merge_ok",
+                        "backend": "shell",
+                        "shell": "powershell",
+                        "command": f"& '{sys.executable}' -c \"import sys; sys.stderr.write('warn'); open(sys.argv[1],'w').write('ok')\" {{output_file}} 2>&1",
+                        "output_file": "02_scientists/merge_ok.txt",
+                    },
+                ],
+            },
+        }), encoding="utf-8")
+        self._run_cli("run", str(spec_err), "--job-id", "ps_err")
+        st_err = core.read_json(self.root / "_orchestration" / "ps_err" / "state.json")
+        self.assertEqual(st_err["status"], "done")
+        spec_fail = self.root / "ps_fail.json"
+        spec_fail.write_text(json.dumps({
+            "campaign_name": "ps_fail",
+            "project_dir": str(self.root),
+            "stages": {"02_scientists": [{
+                "task_id": "redir_fail",
+                "backend": "shell",
+                "shell": "powershell",
+                "retry_exit_codes": [],
+                "command": f"& '{sys.executable}' -c \"import sys; sys.stderr.write('bad'); sys.exit(3)\" 2> {{run_dir}}/err.txt",
+            }]},
+        }), encoding="utf-8")
+        self._run_cli("run", str(spec_fail), "--job-id", "ps_fail", expect=1)
+        st_fail = core.read_json(self.root / "_orchestration" / "ps_fail" / "state.json")
+        self.assertIn("exit 3", st_fail["tasks"]["redir_fail"]["last_error"])
+
+        # 2. Ctrl+C while state.json is locked: the stop takes effect within seconds, not after the lock ends
+        drv = self.root / "sig_drv.py"
+        drv.write_text(
+            "import sys,threading,signal\nfrom lab_orchestrator import core\nD=float(sys.argv[1])\n"
+            "threading.Timer(D, lambda: signal.raise_signal(signal.SIGINT)).start()\nsys.exit(core.main(sys.argv[2:]))\n",
+            encoding="utf-8",
+        )
+        spec_sig = self.root / "ps_sig.json"
+        spec_sig.write_text(json.dumps({
+            "campaign_name": "ps_sig",
+            "project_dir": str(self.root),
+            "stages": {"02_scientists": [
+                {"task_id": "quick", "backend": "shell", "command": [sys.executable, "-c", "import time; time.sleep(3)"]},
+                {"task_id": "long", "backend": "shell", "command": [sys.executable, "-c", "import time; time.sleep(100)"]},
+            ]},
+        }), encoding="utf-8")
+        runner = subprocess.Popen(
+            [sys.executable, str(drv), "7", "run", str(spec_sig), "--job-id", "ps_sig"],
+            env=self.env, cwd=str(self.root), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        run_sig = self.root / "_orchestration" / "ps_sig"
+        st_sig = self._wait_state(run_sig, lambda s: s["tasks"]["long"]["pid"] and s["tasks"]["quick"]["pid"])
+        long_pid = st_sig["tasks"]["long"]["pid"]
+        lock_fh = open(run_sig / "state.json", "r", encoding="utf-8")
+        try:
+            t_lock = time.monotonic()
+            while core.is_pid_alive(long_pid) and time.monotonic() - t_lock < 30:
+                time.sleep(0.1)
+            stopped_after = time.monotonic() - t_lock
+        finally:
+            lock_fh.close()
+        try:
+            runner.wait(timeout=30)
+        finally:
+            if core.is_pid_alive(long_pid):
+                core._win_terminate_pid(long_pid)
+        # SIGINT fires about 7 s after launch; the worker must stop well before the 30 s lock window ends
+        self.assertLess(stopped_after, 20.0, f"worker stopped {stopped_after:.1f} s after the lock began")
+        self.assertIn(runner.returncode, (130, 1))
+        log_txt = (run_sig / "logs" / "_orchestrator.log").read_text(encoding="utf-8")
+        self.assertIn("state.json is locked", log_txt)
 
 
 if __name__ == "__main__":

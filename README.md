@@ -287,7 +287,12 @@ logs/              One log per task, plus _orchestrator.log
 
 Prompts, commands, and paths can use placeholders such as `{project_dir}`, `{run_dir}`, `{scientists_dir}`, `{qc_dir}`, `{final_dir}`, and `{output_file}`. In a revision round, `{iteration}` is the round number and `{qc_feedback_file}` is the path of the latest QC feedback. In `shell` commands they are quoted for you.
 
-In PowerShell commands on Windows, a placeholder inside `'...'` or `"..."` is inserted with the right escaping, and an unquoted placeholder is quoted together with the rest of its word, so `$out={output_file}`, `--out={output_file}`, `-Path:{output_file}`, `{run_dir}/x.json`, `{output_file}.bak`, `{run_dir}/a.txt,{run_dir}/b.txt`, and `{ Copy-Item $_ {output_file} }` all work as written. `${name}` keeps its PowerShell meaning (a braced variable), and placeholders in comments are left as they are. PowerShell commands return the exit code of the last native program, so `retry_exit_codes` works the same way as with `bash`.
+In PowerShell commands on Windows, a placeholder inside `'...'` or `"..."` is inserted with the right escaping, and an unquoted placeholder is quoted together with the rest of its word, so `$out={output_file}`, `--out={output_file}`, `-Path:{output_file}`, `{run_dir}/x.json`, `{run_dir}'/my file'`, `{output_file}.bak`, `{run_dir}/a.txt,{run_dir}/b.txt`, and `{ Copy-Item $_ {output_file} }` all work as written. `${name}` keeps its PowerShell meaning (a braced variable), and placeholders in comments are left as they are. PowerShell commands return the exit code of the last native program, so `retry_exit_codes` works the same way as with `bash`. A program that exits 0 but writes to a redirected error stream (`2> log.txt`, `2>&1`) still counts as success, including in Windows PowerShell 5.1.
+
+Two PowerShell rules follow from this, because a placeholder always becomes a quoted string:
+
+- To run a program by a path that starts with a placeholder, put `&` in front: `& {run_dir}/tool.exe x`.
+- Placeholders are text, so `{iteration}+1` gives `2+1`. For arithmetic, convert first: `([int]{iteration}) + 1`.
 
 ### Campaign settings
 
