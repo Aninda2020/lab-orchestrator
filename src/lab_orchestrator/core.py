@@ -677,12 +677,15 @@ def _terminate_verified_pid(
     expected_starttime: Optional[str],
     grace_sec: float = 8.0,
     expected_boot_id: Optional[str] = None,
+    send_term: bool = True,
 ) -> None:
     """Terminate ONE verified process with SIGTERM -> SIGKILL, never its process group.
 
     Used for the orchestrator runner. A foreground runner shares its process group with whatever
     started it (a batch script, SLURM job, or CI step), so signalling the group would stop the
-    caller too. Workers run in their own sessions and are stopped separately.
+    caller too. Workers run in their own sessions and are stopped separately. Pass
+    `send_term=False` when SIGTERM was already sent, so a second signal cannot land while the
+    runner is shutting down.
     """
     if not pid or pid <= 0 or not is_pid_alive(pid):
         return
@@ -691,10 +694,11 @@ def _terminate_verified_pid(
         return
     if Path("/proc").is_dir() and (not expected_starttime or _get_pid_starttime(pid) != expected_starttime):
         return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except Exception:
-        return
+    if send_term:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            return
     deadline = time.monotonic() + grace_sec
     while time.monotonic() < deadline:
         if not is_pid_alive(pid) or _pid_is_zombie(pid):
@@ -3576,12 +3580,14 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         orch_start = state.get("orchestrator_pid_starttime")
         orch_boot = state.get("orchestrator_boot_id")
         cur_boot = _get_boot_id()
+        orch_signalled = False
         if orch_pid and is_pid_alive(orch_pid):
             boot_ok = (not cur_boot) or (not orch_boot) or (orch_boot == cur_boot)
             start_ok = (not Path("/proc").is_dir()) or (bool(orch_start) and _get_pid_starttime(orch_pid) == orch_start)
             if boot_ok and start_ok:
                 try:
                     os.kill(orch_pid, signal.SIGTERM)
+                    orch_signalled = True
                 except Exception:
                     pass
 
@@ -3595,7 +3601,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
                 proc_token=t.get("proc_token"),
             )
         # Stop only the runner process itself: a foreground runner shares its process group with its caller
-        _terminate_verified_pid(orch_pid, orch_start, expected_boot_id=orch_boot)
+        _terminate_verified_pid(orch_pid, orch_start, expected_boot_id=orch_boot, send_term=not orch_signalled)
 
         if not is_fg and tmux_session_exists(session_name):
             subprocess.run(

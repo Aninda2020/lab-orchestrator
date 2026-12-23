@@ -1408,7 +1408,7 @@ class TestV020Features(unittest.TestCase):
         env = dict(os.environ, LAB_ORCH_HOME=str(self.orch_home), PYTHONPATH=src_dir)
         line = (
             " ".join(shlex.quote(x) for x in [sys.executable, "-m", "lab_orchestrator", "run", str(spec_file), "--job-id", "fg_parent"])
-            + "; echo ok > " + shlex.quote(str(marker))
+            + "; echo $? > " + shlex.quote(str(marker))
         )
         wrapper = subprocess.Popen(
             ["bash", "-c", line], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1421,6 +1421,7 @@ class TestV020Features(unittest.TestCase):
             self.assertEqual(cli.main(["cancel", "fg_parent"]), 0)
         wrapper.wait(timeout=30)
         self.assertTrue(marker.exists(), "the script that started `run` must keep running after cancel")
+        self.assertEqual(marker.read_text(encoding="utf-8").strip(), "130", "the runner should exit cleanly with 130")
         self.assertFalse(core.is_pid_alive(worker_pid))
         self.assertEqual(core.read_json(run_dir / "state.json")["status"], "cancelled")
 
