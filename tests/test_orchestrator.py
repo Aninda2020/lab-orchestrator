@@ -1572,7 +1572,7 @@ class TestV020Features(unittest.TestCase):
         for bad in ({"pip_packages": ["numpy --pre"]}, {"pip_packages": ["numpy >= 1.0"]}, {"required_tools": ["my tool"]}):
             with self.assertRaises(ValueError):
                 core.normalize_spec(dict(base, **bad))
-        ok = core.normalize_spec(dict(base, pip_packages=["numpy>=1.26", "scikit-learn[all]"], required_tools=["/opt/My Tools/bin/x"]))
+        ok = core.normalize_spec(dict(base, pip_packages=["numpy>=1.26", "numpy==1.26.*", "scikit-learn[all]"], required_tools=["/opt/My Tools/bin/x"]))
         self.assertEqual(ok["required_tools"], ["/opt/My Tools/bin/x"])
 
     def test_unrecognized_target_app_honors_declared_auditor_family_and_shell_cannot_clear_same_family(self) -> None:
@@ -1797,12 +1797,21 @@ class TestV020Features(unittest.TestCase):
         self.assertTrue(stage2_out.exists(), "Stage 2 output must never be moved by QC archiving")
         self.assertTrue(unlisted_proj.exists(), "undeclared project file in DONE.json must never be moved")
 
+        # Even if raw_data_paths covers the entire project_dir (e.g. '.'), files inside 03_qc/ are still archived
+        in_qc_2 = run_dir / "03_qc" / "qa2.json"
+        in_qc_2.write_text("{}", encoding="utf-8")
+        runner.spec["raw_data_paths"] = ["."]
+        runner._archive_qc_artifacts(spec["stages"]["03_qc"][0], [str(in_qc_2), str(raw_file)])
+        self.assertFalse(in_qc_2.exists(), "03_qc audit file must still archive when raw_data_paths is '.'")
+        self.assertTrue(raw_file.exists(), "project data file must remain protected when raw_data_paths is '.'")
+
     def test_plain_added_auditor_and_family_labels_and_pep440(self) -> None:
         # Family label recognition (including CamelCase & neon-xhigh)
         for label, expected in (
             ("ClaudeScience", "claude"),
             ("claude3", "claude"),
             ("claude_science", "claude"),
+            ("Fable 5", "claude"),
             ("GeminiCLI", "gemini"),
             ("neon-xhigh", "gemini"),
             ("Claude and Gemini", "external"),

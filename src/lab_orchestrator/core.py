@@ -76,7 +76,7 @@ def resolve_agy_model(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) ->
     return model
 
 
-_CLAUDE_WORD_RE = re.compile(r"(?<![a-z])(?:opus|sonnet|haiku)(?![a-z])", re.IGNORECASE)
+_CLAUDE_WORD_RE = re.compile(r"(?<![a-z])(?:opus|sonnet|haiku|fable)(?![a-z])", re.IGNORECASE)
 _GEMINI_WORD_RE = re.compile(r"(?<![a-z])(?:neon|carbon|hydrogen|helium)-(?:low|medium|high|xhigh)(?![a-z])", re.IGNORECASE)
 
 
@@ -1105,7 +1105,7 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
                 f"spec.json 'required_tools' entry {tool!r} contains a space; "
                 "give the full path for an executable in a folder whose name has spaces."
             )
-    pip_packages = _validate_str_list("pip_packages", pattern=r"[A-Za-z0-9][A-Za-z0-9._\-\[\],<>=!~]*")
+    pip_packages = _validate_str_list("pip_packages", pattern=r"[A-Za-z0-9][A-Za-z0-9._\-\[\],<>=!~*]*")
     conda_packages = _validate_str_list("conda_packages", pattern=r"[A-Za-z0-9][A-Za-z0-9._\-<>=!~*]*")
 
     normalized_stages: Dict[str, List[Dict[str, Any]]] = {}
@@ -2374,9 +2374,7 @@ class CampaignRunner:
                 in_qc_dir = True
             except ValueError:
                 in_qc_dir = False
-            if not in_qc_dir and rp not in declared_resolved:
-                continue
-            if _is_protected(rp):
+            if not in_qc_dir and (rp not in declared_resolved or _is_protected(rp)):
                 continue
             _archive_file(p, qc_dir)
 
