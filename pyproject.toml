@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lab-orchestrator"
-version = "0.2.0"
-description = "Zero-timeout, multi-week 4-tier scientific multi-agent orchestrator for Gemini (Antigravity), Claude Science, and native HPC compute inside detached tmux sessions."
+version = "0.3.0"
+description = "Zero-timeout, multi-week 4-tier scientific multi-agent orchestrator for Gemini (Antigravity), Claude Science, and native compute on Linux, macOS, and Windows."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -26,6 +26,7 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",

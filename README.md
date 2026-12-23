@@ -55,11 +55,11 @@
 
 | Requirement | Why | How to get it |
 | :--- | :--- | :--- |
-| Linux (recommended) or macOS | Runs the campaign | |
+| Linux (recommended), macOS, or Windows | Runs the campaign | |
 | Python 3.10 or newer | Runs `lab-orchestrator` | [python.org](https://www.python.org/downloads/) |
-| `tmux` (for `submit` only) | Keeps a detached campaign running after you disconnect. `run` works without it | `sudo apt install tmux` or `brew install tmux` |
-| `bash` | Runs `shell` tasks | Already on most systems |
-| `git` | Lets `pip` install from GitHub | `sudo apt install git` or `brew install git` |
+| `tmux` (for `submit` on Linux/macOS) | Keeps a detached campaign running after you disconnect. `run` and native Windows `submit` work without it | `sudo apt install tmux` or `brew install tmux` |
+| `bash` (or PowerShell / Git Bash on Windows) | Runs string-form `shell` tasks. List-form commands need no shell | Already on Linux/macOS; PowerShell is built into Windows (or install Git for Windows for Git Bash) |
+| `git` | Lets `pip` install from GitHub | `sudo apt install git`, `brew install git`, or [git-scm.com](https://git-scm.com/) |
 
 ### Supported systems
 
@@ -68,8 +68,8 @@
 | Linux with `tmux` | Supported, and tested from start to finish |
 | macOS (with or without `tmux`) | Should work, but a full campaign is not tested on a Mac yet. Use `submit` with `tmux`, or `run` in the foreground without it |
 | Linux containers / SLURM / CI without `tmux` | Supported via `lab-orchestrator run` and `resume --foreground` |
-| Windows with WSL2 | Should work like Linux, but is not tested yet. Install and sign in to `agy` and `claude` inside WSL |
-| Native Windows without WSL2 | Not supported yet |
+| Windows with WSL2 | Supported like Linux (install and sign in to `agy` and `claude` inside WSL) |
+| Native Windows (without WSL2) | Supported via native Win32 Job Objects, `GetProcessTimes` PID verification, `msvcrt` locking, detached background `submit` (`windows-detached`), foreground `run`, and Git Bash / PowerShell fallback |
 
 A computer that goes to sleep pauses the campaign, so turn off automatic sleep for long runs.
 
@@ -259,7 +259,7 @@ flowchart TD
   <img src="docs/assets/resume.png" alt="Submit starts the campaign in tmux. After you disconnect, tasks keep running. If the computer reboots, progress is on disk. One resume command continues and skips finished tasks. Collect shows the checked results. When it waits, status tells you why: qc_blocked, quota_paused, or awaiting_external." width="100%">
 </p>
 
-With `submit`, the campaign runs inside `tmux` on the computer where you submitted it, so closing your SSH session does not stop it. A reboot does. Afterwards, run `lab-orchestrator resume <job_id>`. Finished tasks are skipped, and interrupted ones start again.
+With `submit`, the campaign runs inside `tmux` on Linux/macOS (or as a detached background process on native Windows), so closing your terminal does not stop it. A reboot does. Afterwards, run `lab-orchestrator resume <job_id>`. Finished tasks are skipped, and interrupted ones start again.
 
 With `run`, the campaign lives in your terminal. Closing the terminal stops it cleanly, and `resume` continues it. To keep it going without `tmux`, start it with `nohup`.
 
@@ -271,7 +271,7 @@ Each task names a backend, which is the tool that runs it:
 | :--- | :--- | :--- |
 | `agy` | One Antigravity CLI prompt | Keeps retrying after rate limits and temporary server errors. Other errors get 2 retries by default (`max_non_transient_retries`). |
 | `claude_cli` | One Claude Code CLI prompt | Same as `agy` |
-| `shell` | A command run by `bash` | Only on exit codes 75 and 124 by default (`retry_exit_codes`), or on any failure with `retry_on_failure: true` |
+| `shell` | A command run directly (list form), by `bash` (Linux/macOS/Git Bash), or by PowerShell (Windows fallback; optional `"shell": "auto" \| "bash" \| "powershell"`) | Only on exit codes 75 and 124 by default (`retry_exit_codes`), or on any failure with `retry_on_failure: true` |
 | `external_handoff` | Work done elsewhere, such as in Claude Science | Waits for a `<task_id>_DONE.json` file, with no time limit |
 
 ### Run directory

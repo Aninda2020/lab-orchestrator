@@ -1361,11 +1361,26 @@ class TestV020Features(unittest.TestCase):
             "project_dir": str(self.root),
             "stages": {"02_scientists": [{"task_id": "s1", "backend": "shell", "command": "echo hi"}]},
         })
-        real_which = shutil.which
-        with mock.patch("lab_orchestrator.core.shutil.which", side_effect=lambda c, *a, **kw: None if c == "bash" else real_which(c, *a, **kw)):
-            rep = core.run_preflight(spec=spec_sh, require_tmux=False)
-            self.assertFalse(rep["ok"])
-            self.assertTrue(any(c["name"] == "shell_bash" and c["blocking"] for c in rep["checks"]))
+        if os.name == "nt":
+            with mock.patch("lab_orchestrator.core._resolve_windows_shell", return_value=None):
+                rep = core.run_preflight(spec=spec_sh, require_tmux=False)
+                self.assertFalse(rep["ok"])
+                self.assertTrue(any(c["name"] == "shell_win" and c["blocking"] for c in rep["checks"]))
+            spec_bash_only = core.normalize_spec({
+                "campaign_name": "sh_bash_only",
+                "project_dir": str(self.root),
+                "stages": {"02_scientists": [{"task_id": "s1", "backend": "shell", "shell": "bash", "command": "echo hi"}]},
+            })
+            with mock.patch("lab_orchestrator.core._find_native_windows_bash", return_value=None):
+                rep_b = core.run_preflight(spec=spec_bash_only, require_tmux=False)
+                self.assertFalse(rep_b["ok"])
+                self.assertTrue(any(c["name"] == "shell_bash" and c["blocking"] for c in rep_b["checks"]))
+        else:
+            real_which = shutil.which
+            with mock.patch("lab_orchestrator.core.shutil.which", side_effect=lambda c, *a, **kw: None if c == "bash" else real_which(c, *a, **kw)):
+                rep = core.run_preflight(spec=spec_sh, require_tmux=False)
+                self.assertFalse(rep["ok"])
+                self.assertTrue(any(c["name"] == "shell_bash" and c["blocking"] for c in rep["checks"]))
 
         spec_agy = core.normalize_spec({
             "campaign_name": "agy_auth_test",
@@ -1858,6 +1873,464 @@ class TestV020Features(unittest.TestCase):
         rc = core.CampaignRunner(run_dir, resume=True).run()
         self.assertEqual(rc, 0)
         self.assertEqual(core.read_json(run_dir / "state.json")["status"], "done")
+
+
+@unittest.skipUnless(os.name == "nt", "Windows-only native tests")
+class TestWindowsNative(unittest.TestCase):
+    """End-to-end verification of native Windows process identity, Job Objects, locking, shell, and detached runs."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="lo_win_")
+        self.root = Path(self._tmp.name).resolve()
+        self.orch_home = self.root / "orch_home"
+        self.src_dir = str(Path(core.__file__).resolve().parents[1])
+        self.env = os.environ.copy()
+        self.env["LAB_ORCH_HOME"] = str(self.orch_home)
+        self.env["PYTHONPATH"] = self.src_dir
+        self._p1 = mock.patch.object(core, "ORCHESTRATOR_HOME", self.orch_home)
+        self._p2 = mock.patch.object(core, "JOBS_INDEX_PATH", self.orch_home / "jobs_index.json")
+        self._p1.start()
+        self._p2.start()
+
+    def tearDown(self) -> None:
+        self._p2.stop()
+        self._p1.stop()
+        self._tmp.cleanup()
+
+    def _run_cli(self, *args: str, expect: int = 0) -> str:
+        res = subprocess.run(
+            [sys.executable, "-m", "lab_orchestrator", *args],
+            env=self.env,
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(res.returncode, expect, f"args={args}\nstdout={res.stdout}\nstderr={res.stderr}")
+        return res.stdout
+
+    def _wait_state(self, run_dir: Path, pred, timeout: float = 30.0) -> dict:
+        deadline = time.monotonic() + timeout
+        last_st: dict = {}
+        while time.monotonic() < deadline:
+            try:
+                last_st = core.read_json(run_dir / "state.json")
+                if pred(last_st):
+                    return last_st
+            except Exception:
+                pass
+            time.sleep(0.1)
+        self.fail(f"Timed out waiting for campaign state: {json.dumps(last_st, indent=2)}")
+
+    def test_pid_starttime_verified_liveness_and_mismatch_spared(self) -> None:
+        my_pid = os.getpid()
+        my_start = core._get_pid_starttime(my_pid)
+        self.assertIsNotNone(my_start)
+        self.assertIn(":", my_start)
+        self.assertTrue(core._is_verified_pid_alive(my_pid, my_start))
+        self.assertFalse(core._is_verified_pid_alive(my_pid, "0:0"))
+        self.assertFalse(core._is_verified_pid_alive(my_pid, None))
+
+        # Spawn a harmless sleeper and verify mismatched starttime spares it completely
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            real_start = core._get_pid_starttime(child.pid)
+            self.assertIsNotNone(real_start)
+            core._terminate_verified_pid(child.pid, "999:999", grace_sec=0.1)
+            core._terminate_verified_pgid(child.pid, "999:999", grace_sec=0.1)
+            self.assertTrue(core.is_pid_alive(child.pid), "mismatched starttime must not kill process")
+            # Matching starttime terminates cleanly
+            core._terminate_verified_pid(child.pid, real_start, grace_sec=0.1)
+            child.wait(timeout=10)
+            self.assertFalse(core.is_pid_alive(child.pid))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+    def test_msvcrt_concurrent_jobs_index_locking(self) -> None:
+        n_writers = 10
+        procs = []
+        script = (
+            "import pathlib, sys; "
+            "from lab_orchestrator import core; "
+            "jid = sys.argv[1]; r = pathlib.Path(sys.argv[2]); "
+            "core.register_job(jid, r, r / '_orchestration' / jid, 'windows-detached', jid)"
+        )
+        for i in range(n_writers):
+            p = subprocess.Popen(
+                [sys.executable, "-c", script, f"win_lock_{i}", str(self.root)],
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            procs.append(p)
+        for p in procs:
+            out, err = p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 0, f"writer failed: {out} {err}")
+        idx = core.read_json(self.orch_home / "jobs_index.json")
+        self.assertEqual(len(idx), n_writers)
+        for i in range(n_writers):
+            self.assertIn(f"win_lock_{i}", idx)
+
+    def test_job_object_cancel_kills_worker_and_grandchild_and_spares_parent(self) -> None:
+        pids_file = self.root / "pids.json"
+        worker_script = self.root / "spawn_grandchild.py"
+        worker_script.write_text(
+            "import json, os, pathlib, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "pathlib.Path(sys.argv[1]).write_text(json.dumps({'worker': os.getpid(), 'grandchild': child.pid}), encoding='utf-8')\n"
+            "time.sleep(300)\n",
+            encoding="utf-8",
+        )
+        spec_file = self.root / "win_tree.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "win_tree",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s1",
+                    "backend": "shell",
+                    "command": [sys.executable, str(worker_script), str(pids_file)],
+                }],
+            },
+        }), encoding="utf-8")
+
+        parent_marker = self.root / "parent_rc.txt"
+        parent_script = self.root / "parent_runner.py"
+        parent_script.write_text(
+            "import pathlib, subprocess, sys\n"
+            "res = subprocess.run([sys.executable, '-m', 'lab_orchestrator', 'run', sys.argv[1], '--job-id', 'win_tree'])\n"
+            "pathlib.Path(sys.argv[2]).write_text(str(res.returncode), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        parent = subprocess.Popen(
+            [sys.executable, str(parent_script), str(spec_file), str(parent_marker)],
+            env=self.env,
+            cwd=str(self.root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        run_dir = self.root / "_orchestration" / "win_tree"
+        try:
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline and not pids_file.exists():
+                time.sleep(0.1)
+            self.assertTrue(pids_file.exists(), "worker did not spawn grandchild in time")
+            pids = core.read_json(pids_file)
+            worker_pid, grand_pid = pids["worker"], pids["grandchild"]
+            self.assertTrue(core.is_pid_alive(worker_pid))
+            self.assertTrue(core.is_pid_alive(grand_pid))
+
+            self._run_cli("cancel", "win_tree")
+            parent.wait(timeout=20)
+            self.assertTrue(parent_marker.exists(), "parent script must survive cancel")
+            self.assertEqual(parent_marker.read_text(encoding="utf-8").strip(), "130")
+            # Wait briefly for Windows handle teardown
+            kill_deadline = time.monotonic() + 5.0
+            while time.monotonic() < kill_deadline and (core.is_pid_alive(worker_pid) or core.is_pid_alive(grand_pid)):
+                time.sleep(0.1)
+            self.assertFalse(core.is_pid_alive(worker_pid), "worker PID must be terminated")
+            self.assertFalse(core.is_pid_alive(grand_pid), "grandchild PID must be terminated by Job Object")
+            self.assertEqual(core.read_json(run_dir / "state.json")["status"], "cancelled")
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=5)
+            if pids_file.exists():
+                try:
+                    pids = core.read_json(pids_file)
+                    for k in ("worker", "grandchild"):
+                        if core.is_pid_alive(pids.get(k)):
+                            core._win_terminate_pid(pids[k])
+                except Exception:
+                    pass
+
+    def test_windows_detached_submit_status_list_cancel_resume_collect(self) -> None:
+        gate = self.root / "gate.flag"
+        spec_file = self.root / "win_det.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "win_det",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s1",
+                    "backend": "shell",
+                    "command": [
+                        sys.executable, "-c",
+                        (
+                            "import pathlib, sys, time; g = pathlib.Path(sys.argv[1]); "
+                            "out = pathlib.Path(sys.argv[2]); "
+                            "deadline = time.monotonic() + 120\n"
+                            "while not g.exists() and time.monotonic() < deadline: time.sleep(0.1)\n"
+                            "out.write_text('computed\\n', encoding='utf-8')"
+                        ),
+                        str(gate), "{output_file}",
+                    ],
+                    "output_file": "02_scientists/s1.txt",
+                }],
+                "03_qc": [{
+                    "task_id": "q1",
+                    "backend": "shell",
+                    "command": [
+                        sys.executable, "-c",
+                        "import json, sys; open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps({'audited_tasks': ['s1'], 'overall_status': 'pass', 'claims': [{'claim': 'ok', 'verdict': 'supported'}]}))",
+                        "{output_file}",
+                    ],
+                    "output_file": "03_qc/q1.json",
+                }],
+                "04_final": [{
+                    "task_id": "f1",
+                    "backend": "shell",
+                    "command": [
+                        sys.executable, "-c",
+                        "import sys; open(sys.argv[1], 'w', encoding='utf-8').write('final report\\n')",
+                        "{output_file}",
+                    ],
+                    "output_file": "04_final/report.md",
+                }],
+            },
+        }), encoding="utf-8")
+
+        out_sub = self._run_cli("submit", str(spec_file), "--job-id", "win_det")
+        self.assertIn("windows-detached", out_sub)
+        run_dir = self.root / "_orchestration" / "win_det"
+        st_run = self._wait_state(run_dir, lambda s: s["tasks"]["s1"]["pid"] is not None)
+        self.assertEqual(st_run["tmux_session"], "windows-detached")
+
+        st_txt = self._run_cli("status", "win_det")
+        self.assertIn("mode=windows-detached", st_txt)
+        ls_txt = self._run_cli("list")
+        self.assertIn("win_det", ls_txt)
+        self.assertIn("BG-RUN", ls_txt)
+
+        # Duplicate resume while running must be rejected without --force
+        self._run_cli("resume", "win_det", expect=1)
+
+        # Cancel stops the detached runner and its worker cleanly
+        can_txt = self._run_cli("cancel", "win_det")
+        self.assertIn("detached Windows process terminated", can_txt)
+        self.assertEqual(core.read_json(run_dir / "state.json")["status"], "cancelled")
+        self.assertFalse(core.is_pid_alive(st_run["tasks"]["s1"]["pid"]))
+
+        # Open gate and resume detached; campaign should complete and collect approved deliverables
+        gate.write_text("go", encoding="utf-8")
+        res_txt = self._run_cli("resume", "win_det")
+        self.assertIn("detached Windows background process", res_txt)
+        self._wait_state(run_dir, lambda s: s["status"] == "done", timeout=30.0)
+        col = json.loads(self._run_cli("collect", "win_det", "--json"))
+        self.assertTrue(col["approved"])
+        self.assertEqual(col["final_deliverables"], [str(run_dir / "04_final" / "report.md")])
+        self.assertIn("bg", self._run_cli("list"))
+
+    def test_windows_string_shell_powershell_quoting_and_doctor(self) -> None:
+        # PowerShell placeholder quoting guards spaces, single quotes, and $() injection
+        sub = core.safe_powershell_substitute(
+            "Set-Content -Path {output_file} -Value 'ok'",
+            {"output_file": r"D:\My Dir\it's $(evil).txt"},
+        )
+        self.assertEqual(sub, r"Set-Content -Path 'D:\My Dir\it''s $(evil).txt' -Value 'ok'")
+        sub_dq = core.safe_powershell_substitute(
+            'Write-Output "{project_dir}"',
+            {"project_dir": r"D:\proj\$env:USERNAME"},
+        )
+        self.assertEqual(sub_dq, r'Write-Output "D:\proj\`$env:USERNAME"')
+
+        # Run a real string-form PowerShell task inside a folder with spaces
+        spaced_dir = self.root / "dir with spaces"
+        spaced_dir.mkdir()
+        spec_file = spaced_dir / "ps_spec.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "win_ps",
+            "project_dir": str(spaced_dir),
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "ps1",
+                    "backend": "shell",
+                    "shell": "powershell",
+                    "command": "Set-Content -Path {output_file} -Value 'hello_ps' -Encoding UTF8",
+                    "output_file": "02_scientists/ps_out.txt",
+                }],
+            },
+        }), encoding="utf-8")
+        self._run_cli("run", str(spec_file), "--job-id", "win_ps")
+        out_path = spaced_dir / "_orchestration" / "win_ps" / "02_scientists" / "ps_out.txt"
+        self.assertTrue(out_path.exists())
+        self.assertEqual(out_path.read_text(encoding="utf-8-sig").strip(), "hello_ps")
+
+        # doctor --json passes on Windows with RAM telemetry and tmux=info (or ok)
+        doc = json.loads(self._run_cli("doctor", "--spec", str(spec_file), "--json"))
+        self.assertTrue(doc["ok"], doc["checks"])
+        tmux_chk = next(c for c in doc["checks"] if c["name"] == "tmux")
+        self.assertIn(tmux_chk["status"], ("info", "ok"))
+        telem = core.get_system_telemetry()
+        self.assertIn("GiB used", telem["ram"])
+
+    def test_windows_resume_force_and_abrupt_kill_cleans_job_tree(self) -> None:
+        pids_file = self.root / "force_pids.json"
+        gate_file = self.root / "force_gate.flag"
+        worker_script = self.root / "force_worker.py"
+        worker_script.write_text(
+            "import json, os, pathlib, subprocess, sys, time\n"
+            "gate = pathlib.Path(sys.argv[2])\n"
+            "if gate.exists():\n"
+            "    pathlib.Path(sys.argv[3]).write_text('resumed_ok\\n', encoding='utf-8')\n"
+            "    sys.exit(0)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "pathlib.Path(sys.argv[1]).write_text(json.dumps({'worker': os.getpid(), 'grandchild': child.pid}), encoding='utf-8')\n"
+            "time.sleep(300)\n",
+            encoding="utf-8",
+        )
+        spec_file = self.root / "win_force.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "win_force",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s1",
+                    "backend": "shell",
+                    "command": [sys.executable, str(worker_script), str(pids_file), str(gate_file), "{output_file}"],
+                    "output_file": "02_scientists/s1.txt",
+                }],
+            },
+        }), encoding="utf-8")
+
+        self._run_cli("submit", str(spec_file), "--job-id", "win_force")
+        run_dir = self.root / "_orchestration" / "win_force"
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline and not pids_file.exists():
+            time.sleep(0.1)
+        self.assertTrue(pids_file.exists())
+        pids1 = core.read_json(pids_file)
+        st1 = core.read_json(run_dir / "state.json")
+        runner_pid1 = st1["orchestrator_pid"]
+        self.assertTrue(core.is_pid_alive(pids1["worker"]))
+        self.assertTrue(core.is_pid_alive(pids1["grandchild"]))
+
+        # 1. Abrupt runner kill: Windows KILL_ON_JOB_CLOSE must terminate worker AND grandchild automatically
+        core._win_terminate_pid(runner_pid1)
+        kill_dl = time.monotonic() + 8.0
+        while time.monotonic() < kill_dl and (core.is_pid_alive(pids1["worker"]) or core.is_pid_alive(pids1["grandchild"])):
+            time.sleep(0.1)
+        self.assertFalse(core.is_pid_alive(pids1["worker"]), "abrupt runner kill must terminate worker via Job Object")
+        self.assertFalse(core.is_pid_alive(pids1["grandchild"]), "abrupt runner kill must terminate grandchild via Job Object")
+
+        # 2. Resume detached (starts a fresh worker + grandchild), then test `resume --force` while live
+        pids_file.unlink()
+        self._run_cli("resume", "win_force")
+        deadline2 = time.monotonic() + 25.0
+        while time.monotonic() < deadline2 and not pids_file.exists():
+            time.sleep(0.1)
+        self.assertTrue(pids_file.exists())
+        pids2 = core.read_json(pids_file)
+        self.assertTrue(core.is_pid_alive(pids2["worker"]))
+        self.assertTrue(core.is_pid_alive(pids2["grandchild"]))
+
+        gate_file.write_text("go", encoding="utf-8")
+        self._run_cli("resume", "win_force", "--force")
+        self._wait_state(run_dir, lambda s: s["status"] == "done", timeout=25.0)
+        kill_dl2 = time.monotonic() + 5.0
+        while time.monotonic() < kill_dl2 and (core.is_pid_alive(pids2["worker"]) or core.is_pid_alive(pids2["grandchild"])):
+            time.sleep(0.1)
+        self.assertFalse(core.is_pid_alive(pids2["worker"]), "resume --force must stop old worker")
+        self.assertFalse(core.is_pid_alive(pids2["grandchild"]), "resume --force must stop old grandchild")
+        self.assertEqual((run_dir / "02_scientists" / "s1.txt").read_text(encoding="utf-8").strip(), "resumed_ok")
+
+    def test_windows_fast_cancel_during_awaiting_external_and_done_guard(self) -> None:
+        spec_file = self.root / "win_ext.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "win_ext",
+            "project_dir": str(self.root),
+            "external_poll_seconds": 60,
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "ext1",
+                    "backend": "external_handoff",
+                    "instructions": "Wait for external.",
+                }],
+            },
+        }), encoding="utf-8")
+        self._run_cli("submit", str(spec_file), "--job-id", "win_ext")
+        run_dir = self.root / "_orchestration" / "win_ext"
+        self._wait_state(run_dir, lambda s: s["tasks"]["ext1"]["status"] == "awaiting_external", timeout=20.0)
+
+        t0 = time.monotonic()
+        self._run_cli("cancel", "win_ext")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 6.0, "cancel during awaiting_external must wake promptly instead of waiting 60s")
+        self.assertEqual(core.read_json(run_dir / "state.json")["status"], "cancelled")
+
+        # Fulfill DONE marker, resume in foreground, verify list shows 'fg' and cancel on done fails with rc=1
+        done_path = run_dir / "02_scientists" / "ext1_DONE.json"
+        done_path.write_text(json.dumps({"task_id": "ext1", "status": "done", "output_files": []}), encoding="utf-8")
+        self._run_cli("resume", "win_ext", "--foreground")
+        self.assertEqual(core.read_json(run_dir / "state.json")["status"], "done")
+        self.assertIn("fg", self._run_cli("list"))
+        self._run_cli("cancel", "win_ext", expect=1)
+        self.assertEqual(core.read_json(run_dir / "state.json")["status"], "done")
+
+    def test_windows_cmd_shim_agy_backend_and_routing_policy(self) -> None:
+        shim_dir = self.root / "win_bin"
+        shim_dir.mkdir()
+        agy_cmd = shim_dir / "agy.cmd"
+        agy_cmd.write_text('@echo off\r\necho {"response": "win_agy_ok"}\r\n', encoding="utf-8")
+        env_with_shim = dict(self.env)
+        env_with_shim["PATH"] = f"{shim_dir}{os.pathsep}{env_with_shim.get('PATH', '')}"
+        env_with_shim.pop("LAB_ORCH_ALLOW_PARTNER_MODELS", None)
+
+        spec_ok = self.root / "win_agy.json"
+        spec_ok.write_text(json.dumps({
+            "campaign_name": "win_agy",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "g1",
+                    "backend": "agy",
+                    "prompt": "Compute summary.",
+                    "output_file": "02_scientists/g1.md",
+                }],
+            },
+        }), encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, "-m", "lab_orchestrator", "run", str(spec_ok), "--job-id", "win_agy"],
+            env=env_with_shim, cwd=str(self.root), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        out_md = self.root / "_orchestration" / "win_agy" / "02_scientists" / "g1.md"
+        self.assertEqual(out_md.read_text(encoding="utf-8").strip(), "win_agy_ok")
+
+        # Claude model on agy remains strictly blocked on Windows
+        spec_bad = self.root / "win_agy_bad.json"
+        spec_bad.write_text(json.dumps({
+            "campaign_name": "win_agy_bad",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "g1",
+                    "backend": "agy",
+                    "model": "claude-opus-5-5-high",
+                    "prompt": "Blocked.",
+                }],
+            },
+        }), encoding="utf-8")
+        res_bad = subprocess.run(
+            [sys.executable, "-m", "lab_orchestrator", "run", str(spec_bad), "--job-id", "win_agy_bad"],
+            env=env_with_shim, cwd=str(self.root), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("Refusing Claude model", res_bad.stderr)
 
 
 if __name__ == "__main__":

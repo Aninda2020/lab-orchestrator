@@ -2,6 +2,18 @@
 
 Notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- **Native Windows support (without WSL2):**
+  - **Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`):** Every worker subprocess on Windows is bound to a Job Object so `cancel`, `resume --force`, or an unexpected runner exit terminates the entire worker process tree (worker plus all child/grandchild processes) cleanly while sparing the caller's shell or parent script.
+  - **Win32 PID start-time verification (`GetProcessTimes`):** Records and verifies 100-nanosecond process creation timestamps on Windows so reused PIDs are never terminated or misreported as alive in `status`, `list`, `cancel`, or `resume`.
+  - **Detached background `submit` on Windows (`windows-detached`):** `lab-orchestrator submit` and `resume` launch detached background runners (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) that survive closing the terminal without requiring `tmux`. Shown as `mode=windows-detached` in `status` and `BG-RUN`/`bg` in `list`.
+  - **Windows file locking (`msvcrt`):** Protects `jobs_index.json` against concurrent submissions on Windows via non-blocking `msvcrt.locking` retry loops and transient-`PermissionError` retries in atomic file replacement.
+  - **Windows `shell` task execution and telemetry:** Supports list-form `command` directly and string-form `command` via native Git Bash (excluding the System32 WSL stub) or PowerShell (`pwsh` / `powershell`, with safe PowerShell placeholder quoting), configurable per task via `"shell": "auto" | "bash" | "powershell"`. Adds Windows RAM telemetry via `GlobalMemoryStatusEx`, `os.pathsep`-safe `PATH` construction, and `.exe`/`.cmd` CLI discovery in `doctor` and backends.
+  - **CI and tests:** Added `windows-latest` to GitHub Actions CI and native Windows integration tests covering Job Object process-tree cancellation, `GetProcessTimes` PID verification, concurrent `msvcrt` index locking, detached `submit`/`status`/`list`/`cancel`/`resume`, string-form shell execution, and `doctor`.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
@@ -61,5 +73,6 @@ First public release.
 - `cancel` and `resume` stop only processes that belong to the campaign.
 - Sensitive environment variables are not forwarded to `tmux` or written to the run directory.
 
+[0.3.0]: https://github.com/Aninda2020/lab-orchestrator/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Aninda2020/lab-orchestrator/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Aninda2020/lab-orchestrator/releases/tag/v0.1.0

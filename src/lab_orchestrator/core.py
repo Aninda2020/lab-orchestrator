@@ -43,6 +43,11 @@ try:
 except ImportError:
     fcntl = None  # Windows
 
+try:
+    import msvcrt  # type: ignore[attr-defined]
+except ImportError:
+    msvcrt = None  # POSIX
+
 
 ORCHESTRATOR_HOME = Path(
     os.environ.get("LAB_ORCH_HOME", str(Path.home() / ".lab-orchestrator"))
@@ -317,6 +322,24 @@ def atomic_write_text(path: Path, content: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
+    except PermissionError:
+        if os.name == "nt":
+            replaced = False
+            for attempt in range(15):
+                time.sleep(min(0.1, 0.01 * (attempt + 1)))
+                try:
+                    os.replace(tmp_name, path)
+                    replaced = True
+                    break
+                except PermissionError:
+                    continue
+            if replaced:
+                return
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -330,6 +353,15 @@ def atomic_write_json(path: Path, payload: Any) -> None:
 
 
 def read_json(path: Path) -> Any:
+    if os.name == "nt":
+        for attempt in range(8):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    return json.load(fh)
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(min(0.05, 0.01 * (attempt + 1)))
     with open(path, "r", encoding="utf-8") as fh:
         return json.load(fh)
 
@@ -471,6 +503,281 @@ def safe_shell_substitute(template: str, variables: Dict[str, str]) -> str:
     return pattern.sub(_repl, template)
 
 
+def safe_powershell_substitute(template: str, variables: Dict[str, str]) -> str:
+    """Substitute {key} placeholders in a PowerShell command string safely according to quote context."""
+    if not variables:
+        return template
+    pattern = re.compile("|".join(re.escape("{" + k + "}") for k in variables))
+
+    def _ps_quote_state_at(pos: int) -> str:
+        state = "none"
+        i = 0
+        while i < pos:
+            ch = template[i]
+            if state == "single":
+                if ch == "'":
+                    if i + 1 < pos and template[i + 1] == "'":
+                        i += 2
+                        continue
+                    state = "none"
+                i += 1
+                continue
+            if state == "double":
+                if ch == "`":
+                    i += 2
+                    continue
+                if ch == '"':
+                    state = "none"
+                i += 1
+                continue
+            if ch == "<" and i + 1 < pos and template[i + 1] == "#":
+                end_blk = template.find("#>", i + 2)
+                if end_blk == -1 or end_blk + 2 >= pos:
+                    return "none"
+                i = end_blk + 2
+                continue
+            if ch == "#" and (i == 0 or template[i - 1] in (" ", "\t", "\n", ";")):
+                nl = template.find("\n", i)
+                if nl == -1 or nl >= pos:
+                    return "none"
+                i = nl + 1
+                continue
+            if ch == "'":
+                state = "single"
+            elif ch == '"':
+                state = "double"
+            i += 1
+        return state
+
+    def _repl(match: re.Match) -> str:
+        token = match.group(0)
+        val = variables[token[1:-1]]
+        state = _ps_quote_state_at(match.start())
+        if state == "single":
+            return val.replace("'", "''")
+        if state == "double":
+            return val.replace("`", "``").replace('"', '`"').replace("$", "`$")
+        return "'" + val.replace("'", "''") + "'"
+
+    return pattern.sub(_repl, template)
+
+
+def _find_native_windows_bash() -> Optional[str]:
+    """Find a native Windows bash (Git Bash / MSYS2), excluding the Windows System32 WSL stub."""
+    if os.name != "nt":
+        return shutil.which("bash")
+    which_bash = shutil.which("bash")
+    if which_bash:
+        low = str(Path(which_bash).resolve()).lower()
+        if "\\windows\\system32\\" not in low and "\\windows\\syswow64\\" not in low and "\\windowsapps\\" not in low:
+            return which_bash
+    candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "usr" / "bin" / "bash.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Git" / "bin" / "bash.exe",
+    ]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.extend([
+            Path(local_app) / "Programs" / "Git" / "bin" / "bash.exe",
+            Path(local_app) / "Programs" / "Git" / "usr" / "bin" / "bash.exe",
+        ])
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _resolve_windows_shell(preferred: str = "auto") -> Optional[Tuple[str, str]]:
+    """Return (kind, executable) for string-form shell commands on Windows ('bash' or 'powershell')."""
+    pref = (preferred or "auto").strip().lower()
+    if pref not in ("auto", "bash", "powershell"):
+        return None
+    if pref in ("auto", "bash"):
+        gb = _find_native_windows_bash()
+        if gb:
+            return ("bash", gb)
+        if pref == "bash":
+            return None
+    ps = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+    if ps:
+        return ("powershell", ps)
+    return None
+
+
+def _get_kernel32() -> Any:
+    """Return a cached kernel32 WinDLL with 64-bit-safe argtypes/restype signatures."""
+    if os.name != "nt":
+        return None
+    cached = getattr(_get_kernel32, "_dll", None)
+    if cached is not None:
+        return cached
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+    k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateJobObject.restype = wintypes.BOOL
+
+    k32.GlobalMemoryStatusEx.argtypes = [wintypes.LPVOID]
+    k32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+
+    _get_kernel32._dll = k32
+    return k32
+
+
+class _WindowsJobObject:
+    """Win32 Job Object configured with KILL_ON_JOB_CLOSE to bound a worker's full process tree."""
+
+    def __init__(self) -> None:
+        self.handle: Optional[int] = None
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = _get_kernel32()
+        handle = k32.CreateJobObjectW(None, None)
+        if not handle:
+            return
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = k32.SetInformationJobObject(
+            handle,
+            9,  # JobObjectExtendedLimitInformation
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            k32.CloseHandle(handle)
+            return
+        self.handle = handle
+
+    def assign(self, proc_handle: int) -> bool:
+        if not self.handle or os.name != "nt":
+            return False
+        k32 = _get_kernel32()
+        return bool(k32.AssignProcessToJobObject(self.handle, int(proc_handle)))
+
+    def terminate(self, exit_code: int = 1) -> bool:
+        if not self.handle or os.name != "nt":
+            return False
+        k32 = _get_kernel32()
+        return bool(k32.TerminateJobObject(self.handle, int(exit_code)))
+
+    def close(self) -> None:
+        if self.handle and os.name == "nt":
+            try:
+                _get_kernel32().CloseHandle(self.handle)
+            except Exception:
+                pass
+            self.handle = None
+
+
+def _win_terminate_pid(pid: int, exit_code: int = 1) -> bool:
+    if os.name != "nt" or pid <= 0:
+        return False
+    k32 = _get_kernel32()
+    PROCESS_TERMINATE = 0x0001
+    handle = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+    if not handle:
+        return False
+    try:
+        return bool(k32.TerminateProcess(handle, int(exit_code)))
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _win_terminate_tree(pid: int) -> None:
+    if os.name != "nt" or pid <= 0:
+        return
+    tk = shutil.which("taskkill")
+    if tk:
+        try:
+            res = subprocess.run(
+                [tk, "/PID", str(int(pid)), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0:
+                return
+        except Exception:
+            pass
+    _win_terminate_pid(pid)
+
+
 def _is_checkpoint_filename(path: Path) -> bool:
     """Return True if the filename contains a checkpoint marker such as .ckp, .ckpt, or .checkpoint."""
     low = path.name.lower()
@@ -597,8 +904,35 @@ def _archive_file(path: Path, stage_dir: Path) -> Optional[Path]:
 
 
 def _get_pid_starttime(pid: Optional[int]) -> Optional[str]:
-    """Return Linux /proc/<pid>/stat starttime (field 22), or POSIX `ps -o lstart=` when /proc is unavailable."""
-    if not pid or pid <= 0 or os.name != "posix":
+    """Return process start-time token: Linux /proc/<pid>/stat field 22, POSIX `ps -o lstart=`, or Win32 GetProcessTimes."""
+    if not pid or pid <= 0:
+        return None
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = _get_kernel32()
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        try:
+            creation = wintypes.FILETIME()
+            exit_t = wintypes.FILETIME()
+            kernel_t = wintypes.FILETIME()
+            user_t = wintypes.FILETIME()
+            if k32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_t),
+                ctypes.byref(kernel_t),
+                ctypes.byref(user_t),
+            ):
+                return f"{creation.dwHighDateTime}:{creation.dwLowDateTime}"
+            return None
+        finally:
+            k32.CloseHandle(handle)
+    if os.name != "posix":
         return None
     stat_path = Path(f"/proc/{pid}/stat")
     if stat_path.exists():
@@ -639,8 +973,23 @@ def _terminate_verified_pgid(
     expected_boot_id: Optional[str] = None,
     proc_token: Optional[str] = None,
 ) -> None:
-    """Terminate a process group with SIGTERM -> SIGKILL only when verified by PID starttime,
-    boot_id, and (when leader already exited) live process-group LAB_ORCH_TASK_TOKEN."""
+    """Terminate a process group/tree only when verified by PID starttime, boot_id, and (Linux) proc_token."""
+    if os.name == "nt":
+        if not pid or pid <= 0 or not is_pid_alive(pid):
+            return
+        cur_start = _get_pid_starttime(pid)
+        if not expected_starttime or not cur_start or cur_start != expected_starttime:
+            return
+        _win_terminate_tree(pid)
+        deadline = time.monotonic() + grace_sec
+        while time.monotonic() < deadline:
+            if not is_pid_alive(pid):
+                return
+            time.sleep(0.1)
+        if _get_pid_starttime(pid) == expected_starttime:
+            _win_terminate_pid(pid)
+        return
+
     cur_boot = _get_boot_id()
     if cur_boot and expected_boot_id and expected_boot_id != cur_boot:
         return
@@ -732,6 +1081,19 @@ def _terminate_verified_pid(
     """
     if not pid or pid <= 0 or not is_pid_alive(pid):
         return
+    if os.name == "nt":
+        cur_start = _get_pid_starttime(pid)
+        if not expected_starttime or not cur_start or cur_start != expected_starttime:
+            return
+        deadline = time.monotonic() + grace_sec
+        while time.monotonic() < deadline:
+            if not is_pid_alive(pid):
+                return
+            time.sleep(0.1)
+        if _get_pid_starttime(pid) != expected_starttime:
+            return
+        _win_terminate_pid(pid)
+        return
     cur_boot = _get_boot_id()
     if cur_boot and expected_boot_id and expected_boot_id != cur_boot:
         return
@@ -762,13 +1124,13 @@ def _is_verified_pid_alive(
     expected_starttime: Optional[str],
     expected_boot_id: Optional[str] = None,
 ) -> bool:
-    """Return True iff `pid` is alive and matches its recorded boot_id and POSIX start time."""
+    """Return True iff `pid` is alive and matches its recorded boot_id and start time."""
     if not pid or pid <= 0 or not is_pid_alive(pid):
         return False
     cur_boot = _get_boot_id()
     if cur_boot and expected_boot_id and expected_boot_id != cur_boot:
         return False
-    if os.name == "posix":
+    if os.name in ("posix", "nt"):
         if not expected_starttime:
             return False
         cur_start = _get_pid_starttime(pid)
@@ -787,19 +1149,21 @@ def is_pid_alive(pid: Optional[int]) -> bool:
         return False
     if os.name == "nt":
         import ctypes
+        from ctypes import wintypes
 
+        k32 = _get_kernel32()
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             return False
         try:
-            code = ctypes.c_ulong()
-            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            code = wintypes.DWORD()
+            if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return code.value == STILL_ACTIVE
             return True
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -825,12 +1189,32 @@ def tmux_session_exists(session_name: str) -> bool:
         return False
 
 
+def _default_cli_paths(name: str) -> List[str]:
+    local_bin = Path.home() / ".local" / "bin"
+    if os.name != "nt":
+        return [str(local_bin / name)]
+    paths = [str(local_bin / f"{name}{ext}") for ext in (".exe", ".cmd", ".bat", "")]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        paths.extend([
+            str(Path(appdata) / "npm" / f"{name}.cmd"),
+            str(Path(appdata) / "npm" / f"{name}.exe"),
+        ])
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        paths.extend([
+            str(Path(local_app) / "Programs" / name / f"{name}.exe"),
+            str(Path(local_app) / "Programs" / name / f"{name}.cmd"),
+        ])
+    return paths
+
+
 def resolve_binary(name: str, extra_paths: Optional[List[str]] = None) -> Optional[str]:
     found = shutil.which(name)
     if found:
         return found
     for candidate in extra_paths or []:
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        if os.path.isfile(candidate) and (os.name == "nt" or os.access(candidate, os.X_OK)):
             return candidate
     return None
 
@@ -839,15 +1223,34 @@ def resolve_binary(name: str, extra_paths: Optional[List[str]] = None) -> Option
 def _jobs_index_lock(exclusive: bool = True) -> Iterator[None]:
     ORCHESTRATOR_HOME.mkdir(parents=True, exist_ok=True)
     lock_path = JOBS_INDEX_PATH.with_suffix(".lock")
-    fh = open(lock_path, "a+", encoding="utf-8")
+    fh = open(lock_path, "a+b")
+    win_locked = False
     try:
         if fcntl is not None:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        elif msvcrt is not None:
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    win_locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for lock on {lock_path}")
+                    time.sleep(0.02)
         yield
     finally:
         if fcntl is not None:
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        elif msvcrt is not None and win_locked:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
             except Exception:
                 pass
         fh.close()
@@ -921,7 +1324,10 @@ def get_system_telemetry() -> Dict[str, Any]:
         l1, l5, l15 = os.getloadavg()
         telemetry["cpu_loadavg"] = f"{l1:.2f}, {l5:.2f}, {l15:.2f} (cpus={os.cpu_count() or '?'})"
     except Exception:
-        telemetry["cpu_loadavg"] = "unavailable"
+        if os.name == "nt":
+            telemetry["cpu_loadavg"] = f"cpus={os.cpu_count() or '?'} (loadavg n/a on Windows)"
+        else:
+            telemetry["cpu_loadavg"] = "unavailable"
 
     try:
         meminfo: Dict[str, int] = {}
@@ -935,7 +1341,36 @@ def get_system_telemetry() -> Dict[str, Any]:
         used_gb = max(0.0, total_gb - avail_gb)
         telemetry["ram"] = f"{used_gb:.1f}/{total_gb:.1f} GiB used ({avail_gb:.1f} GiB avail)"
     except Exception:
-        if sys.platform == "darwin":
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", wintypes.DWORD),
+                        ("dwMemoryLoad", wintypes.DWORD),
+                        ("ullTotalPhys", ctypes.c_uint64),
+                        ("ullAvailPhys", ctypes.c_uint64),
+                        ("ullTotalPageFile", ctypes.c_uint64),
+                        ("ullAvailPageFile", ctypes.c_uint64),
+                        ("ullTotalVirtual", ctypes.c_uint64),
+                        ("ullAvailVirtual", ctypes.c_uint64),
+                        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                    ]
+
+                ms = _MEMORYSTATUSEX()
+                ms.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+                if _get_kernel32().GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
+                    total_gb = ms.ullTotalPhys / (1024 ** 3)
+                    avail_gb = ms.ullAvailPhys / (1024 ** 3)
+                    used_gb = max(0.0, total_gb - avail_gb)
+                    telemetry["ram"] = f"{used_gb:.1f}/{total_gb:.1f} GiB used ({avail_gb:.1f} GiB avail)"
+                else:
+                    telemetry["ram"] = "unavailable"
+            except Exception:
+                telemetry["ram"] = "unavailable"
+        elif sys.platform == "darwin":
             try:
                 proc_mem = subprocess.run(
                     ["sysctl", "-n", "hw.memsize"],
@@ -1178,6 +1613,12 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
                         f"Task '{tid}' field 'model_family' is only allowed for 'shell' and 'external_handoff' tasks; "
                         f"the family of '{backend}' tasks is set by the backend and model."
                     )
+            if "shell" in nt and nt["shell"] is not None:
+                if not isinstance(nt["shell"], str) or nt["shell"].strip().lower() not in ("auto", "bash", "powershell"):
+                    raise ValueError(
+                        f"Task '{tid}' field 'shell' must be one of 'auto', 'bash', or 'powershell' (got {nt['shell']!r})."
+                    )
+                nt["shell"] = nt["shell"].strip().lower()
             norm_tasks.append(nt)
         normalized_stages[stage_name] = norm_tasks
 
@@ -1442,16 +1883,23 @@ class CampaignRunner:
         return True
 
     def _sleep_interruptible(self, seconds: float, task_id: str) -> bool:
-        """Sleep up to `seconds`, waking immediately on stop_event and emitting heartbeats every 15s."""
+        """Sleep up to `seconds`, waking promptly on stop_event or .cancelling and emitting heartbeats every 15s."""
         deadline = time.monotonic() + seconds
+        last_hb = time.monotonic()
+        poll_tick = 0.25 if os.name == "nt" else HEARTBEAT_INTERVAL_SEC
         while time.monotonic() < deadline:
-            if self.stop_event.is_set():
+            if self._is_cancelling():
                 return False
-            chunk = min(HEARTBEAT_INTERVAL_SEC, max(0.05, deadline - time.monotonic()))
+            chunk = min(poll_tick, max(0.05, deadline - time.monotonic()))
             if self.stop_event.wait(chunk):
                 return False
-            self.update_task(task_id)
-        return not self.stop_event.is_set()
+            if self._is_cancelling():
+                return False
+            now_m = time.monotonic()
+            if now_m - last_hb >= HEARTBEAT_INTERVAL_SEC or now_m >= deadline:
+                self.update_task(task_id)
+                last_hb = now_m
+        return not self._is_cancelling()
 
     def _compute_backoff(self, attempt_idx: int) -> float:
         sched = self.spec.get("backoff_schedule") or DEFAULT_BACKOFF_SCHEDULE
@@ -1460,7 +1908,12 @@ class CampaignRunner:
         return base + jitter
 
     def _is_cancelling(self) -> bool:
-        return self.stop_event.is_set() or (self.run_dir / ".cancelling").exists()
+        if self.stop_event.is_set():
+            return True
+        if (self.run_dir / ".cancelling").exists():
+            self.stop_event.set()
+            return True
+        return False
 
     def _classify_protected_outputs(
         self, task: Dict[str, Any], outputs: List[Path]
@@ -1555,8 +2008,10 @@ class CampaignRunner:
         """Run a subprocess with timeout=None, live log streaming, and periodic heartbeats."""
         env = os.environ.copy()
         local_bin = str(Path.home() / ".local" / "bin")
-        if local_bin not in env.get("PATH", ""):
-            env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+        cur_path = env.get("PATH", "")
+        path_parts = cur_path.split(os.pathsep) if cur_path else []
+        if local_bin not in path_parts:
+            env["PATH"] = f"{local_bin}{os.pathsep}{cur_path}" if cur_path else local_bin
         if env_extra:
             env.update({k: str(v) for k, v in env_extra.items()})
         proc_token = f"{self.state['job_id']}:{task_id}:{uuid.uuid4().hex[:8]}"
@@ -1573,98 +2028,146 @@ class CampaignRunner:
             log_fh.write(f"\n=== [{utc_now_iso()}] EXEC: {' '.join(shlex.quote(c) for c in cmd)} ===\n")
             log_fh.flush()
 
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                start_new_session=True,
-            )
-            with self.lock:
-                self.active_procs[task_id] = proc
-            proc_pgid: Optional[int] = None
-            try:
-                proc_pgid = os.getpgid(proc.pid)
-            except Exception:
-                proc_pgid = proc.pid
-            self.update_task(
-                task_id,
-                pid=proc.pid,
-                pgid=proc_pgid,
-                pid_starttime=_get_pid_starttime(proc.pid),
-                boot_id=_get_boot_id(),
-                proc_token=proc_token,
-                status="running",
-            )
+            popen_kwargs: Dict[str, Any] = {
+                "cwd": cwd,
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
 
-            io_lock = threading.Lock()
-
-            def pump(stream: Any, prefix: str, record_stdout: bool) -> None:
+            win_job: Optional[_WindowsJobObject] = None
+            win_job_assigned = False
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            if os.name == "nt":
                 try:
-                    for line in iter(stream.readline, ""):
-                        with io_lock:
-                            log_fh.write(f"{prefix}{line}" if prefix else line)
-                            log_fh.flush()
-                            recent_tail.append(line)
-                            if len(recent_tail) > 120:
-                                del recent_tail[:60]
-                            if record_stdout:
-                                captured_stdout_chunks.append(line)
-                finally:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+                    win_job = _WindowsJobObject()
+                    if win_job.handle:
+                        win_job_assigned = win_job.assign(int(proc._handle))  # type: ignore[attr-defined]
+                        if not win_job_assigned:
+                            win_job.close()
+                            win_job = None
+                except Exception:
+                    if win_job is not None:
+                        win_job.close()
+                        win_job = None
 
-            t_out = threading.Thread(target=pump, args=(proc.stdout, "", capture_stdout_file is not None), daemon=True)
-            t_err = threading.Thread(target=pump, args=(proc.stderr, "[stderr] ", False), daemon=True)
-            t_out.start()
-            t_err.start()
-
-            # Zero timeout wait loop with periodic heartbeats
-            while proc.poll() is None:
-                if self._is_cancelling():
-                    self.stop_event.set()
-                    pgid: Optional[int] = None
+            try:
+                with self.lock:
+                    self.active_procs[task_id] = proc
+                proc_pgid: Optional[int] = None
+                if os.name == "posix":
                     try:
-                        pgid = os.getpgid(proc.pid)
-                        os.killpg(pgid, signal.SIGTERM)
+                        proc_pgid = os.getpgid(proc.pid)
                     except Exception:
-                        proc.terminate()
-                    kill_deadline = time.monotonic() + 2.0
-                    while time.monotonic() < kill_deadline:
-                        if pgid is not None:
-                            if not _pgid_alive(pgid):
-                                break
-                        elif proc.poll() is not None:
-                            break
-                        time.sleep(0.1)
-                    if pgid is not None and _pgid_alive(pgid):
+                        proc_pgid = proc.pid
+                else:
+                    proc_pgid = proc.pid
+                self.update_task(
+                    task_id,
+                    pid=proc.pid,
+                    pgid=proc_pgid,
+                    pid_starttime=_get_pid_starttime(proc.pid),
+                    boot_id=_get_boot_id(),
+                    proc_token=proc_token,
+                    status="running",
+                )
+
+                io_lock = threading.Lock()
+
+                def pump(stream: Any, prefix: str, record_stdout: bool) -> None:
+                    try:
+                        for line in iter(stream.readline, ""):
+                            with io_lock:
+                                log_fh.write(f"{prefix}{line}" if prefix else line)
+                                log_fh.flush()
+                                recent_tail.append(line)
+                                if len(recent_tail) > 120:
+                                    del recent_tail[:60]
+                                if record_stdout:
+                                    captured_stdout_chunks.append(line)
+                    finally:
                         try:
-                            os.killpg(pgid, signal.SIGKILL)
+                            stream.close()
                         except Exception:
                             pass
-                    elif proc.poll() is None:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                    break
-                time.sleep(min(HEARTBEAT_INTERVAL_SEC, 2.0))
-                self.update_task(task_id)
 
-            rc = proc.wait()
-            t_out.join(timeout=10)
-            t_err.join(timeout=10)
+                t_out = threading.Thread(target=pump, args=(proc.stdout, "", capture_stdout_file is not None), daemon=True)
+                t_err = threading.Thread(target=pump, args=(proc.stderr, "[stderr] ", False), daemon=True)
+                t_out.start()
+                t_err.start()
 
-            with self.lock:
-                self.active_procs.pop(task_id, None)
+                # Zero timeout wait loop with periodic heartbeats
+                hb_interval = min(HEARTBEAT_INTERVAL_SEC, 2.0)
+                poll_sleep = 0.25 if os.name == "nt" else hb_interval
+                last_hb = time.monotonic()
+                while proc.poll() is None:
+                    if self._is_cancelling():
+                        self.stop_event.set()
+                        if os.name == "nt":
+                            if win_job is not None and win_job_assigned:
+                                win_job.terminate(1)
+                            else:
+                                _win_terminate_tree(proc.pid)
+                            kill_deadline = time.monotonic() + 2.0
+                            while time.monotonic() < kill_deadline and proc.poll() is None:
+                                time.sleep(0.1)
+                            if proc.poll() is None:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                        else:
+                            pgid: Optional[int] = None
+                            try:
+                                pgid = os.getpgid(proc.pid)
+                                os.killpg(pgid, signal.SIGTERM)
+                            except Exception:
+                                proc.terminate()
+                            kill_deadline = time.monotonic() + 2.0
+                            while time.monotonic() < kill_deadline:
+                                if pgid is not None:
+                                    if not _pgid_alive(pgid):
+                                        break
+                                elif proc.poll() is not None:
+                                    break
+                                time.sleep(0.1)
+                            if pgid is not None and _pgid_alive(pgid):
+                                try:
+                                    os.killpg(pgid, signal.SIGKILL)
+                                except Exception:
+                                    pass
+                            elif proc.poll() is None:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                        break
+                    time.sleep(poll_sleep)
+                    now_m = time.monotonic()
+                    if now_m - last_hb >= hb_interval:
+                        self.update_task(task_id)
+                        last_hb = now_m
+
+                rc = proc.wait()
+                t_out.join(timeout=10)
+                t_err.join(timeout=10)
+            finally:
+                if win_job is not None:
+                    win_job.close()
+                with self.lock:
+                    self.active_procs.pop(task_id, None)
 
             log_fh.write(f"=== [{utc_now_iso()}] EXIT CODE: {rc} ===\n")
             log_fh.flush()
@@ -1721,9 +2224,9 @@ class CampaignRunner:
         cwd = safe_substitute(str(task.get("cwd") or self.spec["project_dir"]), base_vars)
 
         if backend == "agy":
-            exe = resolve_binary("agy", [str(Path.home() / ".local" / "bin" / "agy")])
+            exe = resolve_binary("agy", _default_cli_paths("agy"))
             if not exe:
-                raise RuntimeError("`agy` binary not found in PATH or ~/.local/bin/agy.")
+                raise RuntimeError("`agy` binary not found in PATH or ~/.local/bin.")
             resolved_model = resolve_agy_model(stage, task, self.spec)
             cmd = [exe, "-p", cli_prompt, "--output-format", output_format, "--print-timeout", "0"]
             cmd += ["--model", resolved_model]
@@ -1740,9 +2243,9 @@ class CampaignRunner:
             if task.get("dangerously_skip_permissions"):
                 cmd.append("--dangerously-skip-permissions")
         else:
-            exe = resolve_binary("claude", [str(Path.home() / ".local" / "bin" / "claude")])
+            exe = resolve_binary("claude", _default_cli_paths("claude"))
             if not exe:
-                raise RuntimeError("`claude` CLI binary not found in PATH or ~/.local/bin/claude.")
+                raise RuntimeError("`claude` CLI binary not found in PATH or ~/.local/bin.")
             cmd = [exe, "-p", cli_prompt, "--output-format", output_format]
             if task.get("model"):
                 cmd += ["--model", str(task["model"])]
@@ -1865,6 +2368,19 @@ class CampaignRunner:
             raise ValueError(f"Shell task '{task_id}' requires a 'command' field.")
         if isinstance(raw_cmd, list):
             cmd = [safe_substitute(str(c), base_vars) for c in raw_cmd]
+        elif os.name == "nt":
+            shell_pref = str(task.get("shell") or "auto").lower().strip()
+            resolved_sh = _resolve_windows_shell(shell_pref)
+            if not resolved_sh:
+                raise RuntimeError(
+                    f"Shell task '{task_id}' requires a Windows shell (requested '{shell_pref}'), "
+                    "but neither Git Bash nor PowerShell was found. Use a list-form 'command' or install Git for Windows."
+                )
+            sh_kind, sh_exe = resolved_sh
+            if sh_kind == "bash":
+                cmd = [sh_exe, "-lc", safe_shell_substitute(str(raw_cmd), base_vars)]
+            else:
+                cmd = [sh_exe, "-NoProfile", "-NonInteractive", "-Command", safe_powershell_substitute(str(raw_cmd), base_vars)]
         else:
             cmd = ["bash", "-lc", safe_shell_substitute(str(raw_cmd), base_vars)]
 
@@ -2133,7 +2649,7 @@ class CampaignRunner:
             else:
                 raise ValueError(f"Unknown backend: {backend}")
 
-            if self.stop_event.is_set():
+            if self._is_cancelling():
                 return False
             self.log(f"[{task_id}] Completed successfully.")
             return True
@@ -2285,7 +2801,7 @@ class CampaignRunner:
                     else:
                         failed_ids.add(tid)
 
-        return (len(failed_ids) == 0) and (not blocked_ids) and (not self.stop_event.is_set())
+        return (len(failed_ids) == 0) and (not blocked_ids) and (not self._is_cancelling())
 
     def _declared_artifact_paths(self, task: Dict[str, Any]) -> List[Path]:
         """All declared output paths of a task, including `expected_outputs` of `external_handoff` tasks."""
@@ -2791,6 +3307,8 @@ class CampaignRunner:
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, self._handle_signal)
         if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
             signal.signal(signal.SIGHUP, self._handle_signal)
         self._quota_paused = False
@@ -3003,6 +3521,70 @@ def spawn_tmux_runner(run_dir: Path, job_id: str, resume: bool = False) -> str:
     if res.returncode != 0:
         raise RuntimeError(f"Failed to launch tmux session '{session_name}': {res.stderr.strip()}")
     return session_name
+
+
+def spawn_detached_windows_runner(run_dir: Path, job_id: str, resume: bool = False) -> str:
+    """Spawn a detached background orchestrator process on native Windows without tmux."""
+    py_exe = sys.executable
+    if not py_exe:
+        raise RuntimeError("Python executable path could not be determined.")
+    cmd = [py_exe, "-m", "lab_orchestrator", "_run", "--run-dir", str(run_dir)]
+    if resume:
+        cmd.append("--resume")
+
+    env = os.environ.copy()
+    env.setdefault("LAB_ORCH_HOME", str(ORCHESTRATOR_HOME))
+    pkg_parent = str(Path(__file__).resolve().parents[1])
+    if (Path(pkg_parent) / "lab_orchestrator" / "__init__.py").is_file():
+        cur_pp = env.get("PYTHONPATH", "")
+        if pkg_parent not in (cur_pp.split(os.pathsep) if cur_pp else []):
+            env["PYTHONPATH"] = f"{pkg_parent}{os.pathsep}{cur_pp}" if cur_pp else pkg_parent
+
+    boot_log = run_dir / "logs" / "_orchestrator_boot.log"
+    boot_log.parent.mkdir(parents=True, exist_ok=True)
+    flags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+    with open(boot_log, "a", encoding="utf-8") as boot_fh:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(run_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=boot_fh,
+            stderr=boot_fh,
+            creationflags=flags,
+            close_fds=True,
+        )
+
+    state_path = run_dir / "state.json"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            st = read_json(state_path)
+            if st.get("orchestrator_pid") or st.get("status") != "pending":
+                return "windows-detached"
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+
+    if proc.poll() is not None:
+        try:
+            st = read_json(state_path)
+            if st.get("status") != "pending":
+                return "windows-detached"
+        except Exception:
+            pass
+        err_txt = tail_lines(boot_log, 10)
+        raise RuntimeError(
+            f"Detached Windows runner for '{job_id}' exited early (code {proc.returncode}): "
+            + (" | ".join(err_txt) if err_txt else "see logs/_orchestrator_boot.log")
+        )
+    return "windows-detached"
 
 
 def _parse_pep440_key(ver: str) -> Tuple[Tuple[int, ...], int, int]:
@@ -3222,7 +3804,12 @@ def run_preflight(
 
     # 4. tmux availability
     tmux_bin = shutil.which("tmux")
-    if tmux_bin:
+    if os.name == "nt":
+        if tmux_bin:
+            _add("tmux", "ok", tmux_bin)
+        else:
+            _add("tmux", "info", "not used on native Windows (`submit` uses detached background process)")
+    elif tmux_bin:
         _add("tmux", "ok", tmux_bin)
     elif require_tmux:
         _add("tmux", "fail", "tmux not found on PATH (required for detached `submit`; use `run` for foreground mode)", blocking=True)
@@ -3261,7 +3848,7 @@ def run_preflight(
     uses_claude = any(t["backend"] == "claude_cli" for _, t in all_tasks)
 
     # 6. agy CLI (+ login status in doctor)
-    agy_bin = resolve_binary("agy", [str(Path.home() / ".local" / "bin" / "agy")])
+    agy_bin = resolve_binary("agy", _default_cli_paths("agy"))
     if agy_bin:
         _add("agy_cli", "ok", agy_bin)
         if check_agy_auth:
@@ -3279,17 +3866,17 @@ def run_preflight(
             except Exception as exc:
                 _add("agy_auth", "warn", f"could not check login status ({exc})")
     elif uses_agy:
-        _add("agy_cli", "fail", "`agy` not found in PATH or ~/.local/bin/agy (required by campaign)", blocking=True)
+        _add("agy_cli", "fail", "`agy` not found in PATH or ~/.local/bin (required by campaign)", blocking=True)
         manual_actions.append("Install Antigravity CLI (`agy`) and run `agy login`.")
     else:
         _add("agy_cli", "info", "not found (optional unless a task uses backend 'agy')")
 
     # 7. claude CLI
-    claude_bin = resolve_binary("claude", [str(Path.home() / ".local" / "bin" / "claude")])
+    claude_bin = resolve_binary("claude", _default_cli_paths("claude"))
     if claude_bin:
         _add("claude_cli", "ok", claude_bin)
     elif uses_claude:
-        _add("claude_cli", "fail", "`claude` CLI not found in PATH or ~/.local/bin/claude (required by campaign)", blocking=True)
+        _add("claude_cli", "fail", "`claude` CLI not found in PATH or ~/.local/bin (required by campaign)", blocking=True)
         manual_actions.append("Install Claude Code CLI (`claude`) and sign in.")
     else:
         _add("claude_cli", "info", "not found (optional unless a task uses backend 'claude_cli')")
@@ -3348,22 +3935,49 @@ def run_preflight(
                 else:
                     _add("cross_model_qc", "ok", "independent Stage 3 auditor family configured")
 
-        # 8d. Required tools + list-form shell command[0] + bash for string-form shell commands
-        uses_str_shell = any(
-            t["backend"] == "shell" and isinstance(t.get("command"), str) for _, t in all_tasks
-        )
-        if uses_str_shell:
-            bash_bin = shutil.which("bash")
-            if bash_bin:
-                _add("shell_bash", "ok", bash_bin)
+        # 8d. Required tools + list-form shell command[0] + shell interpreter for string-form shell commands
+        str_shell_tasks = [
+            t for _, t in all_tasks
+            if t["backend"] == "shell" and isinstance(t.get("command"), str)
+        ]
+        if str_shell_tasks:
+            if os.name == "nt":
+                needed_modes = sorted({str(t.get("shell") or "auto").lower().strip() for t in str_shell_tasks})
+                for mode in needed_modes:
+                    resolved_sh = _resolve_windows_shell(mode)
+                    if resolved_sh:
+                        sh_kind, sh_exe = resolved_sh
+                        chk_name = "shell_bash" if mode == "bash" else "shell_win"
+                        _add(chk_name, "ok", f"{sh_kind}: {sh_exe}")
+                    else:
+                        if mode == "bash":
+                            _add(
+                                "shell_bash",
+                                "fail",
+                                "Git Bash not found (required by task with shell='bash'; install Git for Windows or use shell='powershell' / list-form command)",
+                                blocking=True,
+                            )
+                            manual_actions.append("Install Git for Windows (Git Bash) or set `\"shell\": \"powershell\"` / use list-form `command`.")
+                        else:
+                            _add(
+                                "shell_win",
+                                "fail",
+                                f"Windows shell (mode='{mode}') not found (install Git for Windows / PowerShell or use list-form `command`)",
+                                blocking=True,
+                            )
+                            manual_actions.append("Install Git for Windows or PowerShell, or rewrite shell tasks as list-form `command`.")
             else:
-                _add(
-                    "shell_bash",
-                    "fail",
-                    "`bash` not found on PATH (required for string-form shell commands; install bash or use list-form `command`)",
-                    blocking=True,
-                )
-                manual_actions.append("Install `bash` (or use WSL2 on Windows) or rewrite shell tasks as list-form `command`.")
+                bash_bin = shutil.which("bash")
+                if bash_bin:
+                    _add("shell_bash", "ok", bash_bin)
+                else:
+                    _add(
+                        "shell_bash",
+                        "fail",
+                        "`bash` not found on PATH (required for string-form shell commands; install bash or use list-form `command`)",
+                        blocking=True,
+                    )
+                    manual_actions.append("Install `bash` or rewrite shell tasks as list-form `command`.")
 
         tools_to_check: List[Tuple[str, Path]] = [(tl, proj_root) for tl in spec.get("required_tools", [])]
         seen_tools: set[Tuple[str, str]] = {(tl, str(proj_root)) for tl in spec.get("required_tools", [])}
@@ -3587,12 +4201,13 @@ def _init_campaign_files(spec: Dict[str, Any], job_id: str, run_dir: Path, tmux_
 
 def cmd_submit(args: argparse.Namespace) -> int:
     spec_path = Path(args.spec).expanduser().resolve()
-    spec, job_id, run_dir, tmux_session = _prepare_campaign(spec_path, args.job_id, tmux_session=None)
+    default_session = "windows-detached" if os.name == "nt" else None
+    spec, job_id, run_dir, tmux_session = _prepare_campaign(spec_path, args.job_id, tmux_session=default_session)
 
     if not getattr(args, "skip_preflight", False):
         report = run_preflight(
             spec=spec,
-            require_tmux=True,
+            require_tmux=(os.name != "nt"),
             install_missing=getattr(args, "install_missing", False),
             assume_yes=getattr(args, "yes", False),
             check_agy_auth=False,
@@ -3600,12 +4215,21 @@ def cmd_submit(args: argparse.Namespace) -> int:
         if not report["ok"]:
             _print_preflight_report(report, stream=sys.stderr)
             return 1
-    elif not shutil.which("tmux"):
+    elif os.name != "nt" and not shutil.which("tmux"):
         raise RuntimeError(
             "`tmux` is not installed or not on PATH. Install tmux (e.g. `sudo apt install tmux` or `brew install tmux`) before running detached campaigns."
         )
 
     _init_campaign_files(spec, job_id, run_dir, tmux_session)
+    if os.name == "nt":
+        spawn_detached_windows_runner(run_dir, job_id, resume=False)
+        print(f"Submitted campaign: {spec['campaign_name']}")
+        print(f"  job_id:       {job_id}")
+        print(f"  run_dir:      {run_dir}")
+        print("  mode:         windows-detached")
+        print(f"  status:       lab-orchestrator status {job_id}")
+        return 0
+
     spawn_tmux_runner(run_dir, job_id, resume=False)
 
     print(f"Submitted campaign: {spec['campaign_name']}")
@@ -3643,8 +4267,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     run_dir = locate_run_dir(args.job_id, args.project_dir)
     state = read_json(run_dir / "state.json")
-    is_fg = state.get("tmux_session") == "foreground"
-    tmux_alive = False if is_fg else tmux_session_exists(state["tmux_session"])
+    session_mode = state.get("tmux_session")
+    is_fg = session_mode == "foreground"
+    is_win_bg = session_mode == "windows-detached"
+    tmux_alive = False if (is_fg or is_win_bg) else tmux_session_exists(session_mode)
     orch_pid = state.get("orchestrator_pid")
     orch_alive = _is_verified_pid_alive(
         orch_pid,
@@ -3682,8 +4308,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Status:   {state['status']}  |  Stage: {state.get('current_stage') or '-'}  |  Progress: {done_cnt}/{len(tasks)} tasks done")
     if is_fg:
         print(f"Session:  mode=foreground  |  PID={orch_pid or '-'} ({'ALIVE' if orch_alive else 'DEAD'})  |  Heartbeat age: {human_age(state.get('heartbeat_at'))}")
+    elif is_win_bg:
+        print(f"Session:  mode=windows-detached  |  PID={orch_pid or '-'} ({'ALIVE' if orch_alive else 'DEAD'})  |  Heartbeat age: {human_age(state.get('heartbeat_at'))}")
     else:
-        print(f"Session:  tmux={state['tmux_session']} ({'ALIVE' if tmux_alive else 'STOPPED'})  |  PID={orch_pid or '-'} ({'ALIVE' if orch_alive else 'DEAD'})  |  Heartbeat age: {human_age(state.get('heartbeat_at'))}")
+        print(f"Session:  tmux={session_mode} ({'ALIVE' if tmux_alive else 'STOPPED'})  |  PID={orch_pid or '-'} ({'ALIVE' if orch_alive else 'DEAD'})  |  Heartbeat age: {human_age(state.get('heartbeat_at'))}")
     print(f"System:   CPU load: {telemetry['cpu_loadavg']}  |  RAM: {telemetry['ram']}")
     print(f"GPU:      {telemetry['gpu']}")
     if state.get("status") == "qc_blocked":
@@ -3724,6 +4352,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     _sync_spec_tasks_to_state(spec, state, run_dir)
     session_name = state["tmux_session"]
     use_foreground = bool(getattr(args, "foreground", False)) or (session_name == "foreground")
+    use_win_bg = (not use_foreground) and (os.name == "nt" or session_name == "windows-detached")
     if getattr(args, "accept_qc", None) is not None:
         if not args.accept_qc.strip() or state.get("status") != "qc_blocked":
             print(
@@ -3736,15 +4365,14 @@ def cmd_resume(args: argparse.Namespace) -> int:
             "accepted_at": utc_now_iso(),
             "accepted": state.get("qc_summary", {}).get("blocking", []),
         }
-    if session_name == "foreground":
-        orch_pid = state.get("orchestrator_pid")
-        if _is_verified_pid_alive(
-            orch_pid,
-            state.get("orchestrator_pid_starttime"),
-            state.get("orchestrator_boot_id"),
-        ) and not args.force:
+    orch_pid = state.get("orchestrator_pid")
+    orch_start = state.get("orchestrator_pid_starttime")
+    orch_boot = state.get("orchestrator_boot_id")
+    if session_name in ("foreground", "windows-detached"):
+        if _is_verified_pid_alive(orch_pid, orch_start, orch_boot) and not args.force:
+            mode_label = "foreground" if session_name == "foreground" else "detached Windows background"
             print(
-                f"Campaign '{args.job_id}' is already running in foreground (PID={orch_pid}). "
+                f"Campaign '{args.job_id}' is already running in {mode_label} (PID={orch_pid}). "
                 "Use `status` or pass --force.",
                 file=sys.stderr,
             )
@@ -3759,15 +4387,15 @@ def cmd_resume(args: argparse.Namespace) -> int:
             stderr=subprocess.DEVNULL,
         )
 
-    # Clear any leftover cancel sentinel from an earlier cancellation
     cancel_flag = run_dir / ".cancelling"
-    if cancel_flag.exists():
-        try:
-            cancel_flag.unlink()
-        except OSError:
-            pass
+    # On Windows with --force on a live runner, signal via .cancelling first so Job Objects terminate cleanly
+    if os.name == "nt" and _is_verified_pid_alive(orch_pid, orch_start, orch_boot):
+        atomic_write_text(cancel_flag, utc_now_iso() + "\n")
+        wait_deadline = time.monotonic() + 5.0
+        while time.monotonic() < wait_deadline and _is_verified_pid_alive(orch_pid, orch_start, orch_boot):
+            time.sleep(0.1)
 
-    # Always clean up any orphaned worker and orchestrator process groups
+    # Always clean up any orphaned worker and orchestrator process groups/trees
     for t in state["tasks"].values():
         _terminate_verified_pgid(
             t.get("pid"),
@@ -3789,10 +4417,18 @@ def cmd_resume(args: argparse.Namespace) -> int:
             t["stashed_outputs"] = {}
     # Stop only the runner process itself: a foreground runner shares its process group with its caller
     _terminate_verified_pid(
-        state.get("orchestrator_pid"),
-        state.get("orchestrator_pid_starttime"),
-        expected_boot_id=state.get("orchestrator_boot_id"),
+        orch_pid,
+        orch_start,
+        grace_sec=1.0 if os.name == "nt" else 8.0,
+        expected_boot_id=orch_boot,
     )
+
+    # Clear any cancel sentinel before starting the resumed runner
+    if cancel_flag.exists():
+        try:
+            cancel_flag.unlink()
+        except OSError:
+            pass
 
     # Reset interrupted/failed/cancelled/quota_paused tasks back to pending while keeping verified 'done' tasks intact
     for t in state["tasks"].values():
@@ -3816,6 +4452,16 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 "foreground",
                 state.get("campaign_name", args.job_id),
             )
+    elif use_win_bg:
+        state["tmux_session"] = "windows-detached"
+        if session_name != "windows-detached":
+            register_job(
+                args.job_id,
+                Path(state["project_dir"]),
+                run_dir,
+                "windows-detached",
+                state.get("campaign_name", args.job_id),
+            )
     state["status"] = "pending"
     state["orchestrator_pid"] = None
     state["orchestrator_pid_starttime"] = None
@@ -3826,6 +4472,12 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print(f"Resuming campaign '{args.job_id}' in foreground mode.")
         runner = CampaignRunner(run_dir, resume=True)
         return runner.run()
+
+    if use_win_bg:
+        spawn_detached_windows_runner(run_dir, args.job_id, resume=True)
+        print(f"Resumed campaign '{args.job_id}' in detached Windows background process.")
+        print(f"  status: lab-orchestrator status {args.job_id}")
+        return 0
 
     spawn_tmux_runner(run_dir, args.job_id, resume=True)
     print(f"Resumed campaign '{args.job_id}' in detached tmux session '{session_name}'.")
@@ -3905,9 +4557,14 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     state = read_json(run_dir / "state.json")
     session_name = state["tmux_session"]
     is_fg = session_name == "foreground"
-    tmux_alive = False if is_fg else tmux_session_exists(session_name)
+    is_win_bg = session_name == "windows-detached"
+    tmux_alive = False if (is_fg or is_win_bg) else tmux_session_exists(session_name)
+    orch_pid = state.get("orchestrator_pid")
+    orch_start = state.get("orchestrator_pid_starttime")
+    orch_boot = state.get("orchestrator_boot_id")
+    runner_alive = _is_verified_pid_alive(orch_pid, orch_start, orch_boot) if (is_fg or is_win_bg) else tmux_alive
 
-    if state.get("status") == "done" and not tmux_alive:
+    if state.get("status") == "done" and not runner_alive:
         print(f"Campaign '{args.job_id}' is already done; nothing to cancel.", file=sys.stderr)
         return 1
 
@@ -3919,37 +4576,54 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
     cancel_flag = run_dir / ".cancelling"
     try:
-        # Signal runner immediately via sentinel file + non-blocking SIGTERM so no queued tasks start
+        # Signal runner immediately via sentinel file so no queued tasks start
         atomic_write_text(cancel_flag, utc_now_iso() + "\n")
-        orch_pid = state.get("orchestrator_pid")
-        orch_start = state.get("orchestrator_pid_starttime")
-        orch_boot = state.get("orchestrator_boot_id")
-        orch_signalled = False
-        if _is_verified_pid_alive(orch_pid, orch_start, orch_boot):
+        if os.name == "nt":
+            # Wait briefly for the Windows runner to notice .cancelling, terminate its Job Object trees, and exit 130
+            if _is_verified_pid_alive(orch_pid, orch_start, orch_boot):
+                wait_deadline = time.monotonic() + 5.0
+                while time.monotonic() < wait_deadline and _is_verified_pid_alive(orch_pid, orch_start, orch_boot):
+                    time.sleep(0.1)
             try:
-                os.kill(orch_pid, signal.SIGTERM)
-                orch_signalled = True
+                latest_tasks = read_json(run_dir / "state.json").get("tasks", state["tasks"])
             except Exception:
-                pass
+                latest_tasks = state["tasks"]
+            for t in latest_tasks.values():
+                _terminate_verified_pgid(
+                    t.get("pid"),
+                    t.get("pid_starttime"),
+                    pgid=t.get("pgid"),
+                    expected_boot_id=t.get("boot_id"),
+                    proc_token=t.get("proc_token"),
+                )
+            _terminate_verified_pid(orch_pid, orch_start, grace_sec=1.0, expected_boot_id=orch_boot, send_term=False)
+        else:
+            orch_signalled = False
+            if _is_verified_pid_alive(orch_pid, orch_start, orch_boot):
+                try:
+                    os.kill(orch_pid, signal.SIGTERM)
+                    orch_signalled = True
+                except Exception:
+                    pass
 
-        # Terminate verified worker process groups (with boot_id + proc_token guard), then orchestrator, then tmux
-        for t in state["tasks"].values():
-            _terminate_verified_pgid(
-                t.get("pid"),
-                t.get("pid_starttime"),
-                pgid=t.get("pgid"),
-                expected_boot_id=t.get("boot_id"),
-                proc_token=t.get("proc_token"),
-            )
-        # Stop only the runner process itself: a foreground runner shares its process group with its caller
-        _terminate_verified_pid(orch_pid, orch_start, expected_boot_id=orch_boot, send_term=not orch_signalled)
+            # Terminate verified worker process groups (with boot_id + proc_token guard), then orchestrator, then tmux
+            for t in state["tasks"].values():
+                _terminate_verified_pgid(
+                    t.get("pid"),
+                    t.get("pid_starttime"),
+                    pgid=t.get("pgid"),
+                    expected_boot_id=t.get("boot_id"),
+                    proc_token=t.get("proc_token"),
+                )
+            # Stop only the runner process itself: a foreground runner shares its process group with its caller
+            _terminate_verified_pid(orch_pid, orch_start, expected_boot_id=orch_boot, send_term=not orch_signalled)
 
-        if not is_fg and tmux_session_exists(session_name):
-            subprocess.run(
-                ["tmux", "kill-session", "-t", _tmux_target(session_name)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            if not is_fg and not is_win_bg and tmux_session_exists(session_name):
+                subprocess.run(
+                    ["tmux", "kill-session", "-t", _tmux_target(session_name)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
 
         # Re-read state after processes have exited so we never lose final worker updates or race with runner exit
         state = read_json(run_dir / "state.json")
@@ -3989,6 +4663,8 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
     if is_fg:
         print(f"Cancelled campaign '{args.job_id}' (foreground process terminated; state marked cancelled).")
+    elif is_win_bg:
+        print(f"Cancelled campaign '{args.job_id}' (detached Windows process terminated; state marked cancelled).")
     else:
         print(f"Cancelled campaign '{args.job_id}' (tmux session '{session_name}' terminated; state marked cancelled).")
     return 0
@@ -4021,6 +4697,8 @@ def cmd_list(_args: argparse.Namespace) -> int:
             session_mode = meta["tmux_session"]
         if session_mode == "foreground":
             alive = "FG-RUN" if _is_verified_pid_alive(orch_pid, orch_start, orch_boot) else "fg"
+        elif session_mode == "windows-detached":
+            alive = "BG-RUN" if _is_verified_pid_alive(orch_pid, orch_start, orch_boot) else "bg"
         else:
             alive = "ALIVE" if tmux_session_exists(session_mode) else "stopped"
         print(f"{job_id:<38} {status:<12} {alive:<8} {stage:<14} {meta['project_dir']}")
