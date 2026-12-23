@@ -738,5 +738,347 @@ class TestTmuxEndToEnd(unittest.TestCase):
         self.assertFalse(json.loads(self.cli("status", "stop", "--json"))["tmux_alive"])
 
 
+class TestV020Features(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.orch_home = self.root / "orch_home"
+        self._p1 = mock.patch.object(core, "ORCHESTRATOR_HOME", self.orch_home)
+        self._p2 = mock.patch.object(core, "JOBS_INDEX_PATH", self.orch_home / "jobs_index.json")
+        self._p1.start()
+        self._p2.start()
+
+    def tearDown(self) -> None:
+        self._p2.stop()
+        self._p1.stop()
+        self._tmp.cleanup()
+
+    def test_cross_model_qc_enforced_by_default(self) -> None:
+        run_dir = self.root / "_orchestration" / "xmodel1"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        qc_file = run_dir / "03_qc" / "qc.json"
+        qc_file.write_text(
+            json.dumps({
+                "audited_tasks": ["sci_gemini"],
+                "overall_status": "pass",
+                "claims": [{"claim": "x=1", "verdict": "supported"}],
+            }),
+            encoding="utf-8",
+        )
+
+        # Same-family (agy gemini -> agy gemini) must block
+        spec_same = core.normalize_spec({
+            "campaign_name": "same_fam",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{"task_id": "sci_gemini", "backend": "agy", "prompt": "analyze"}],
+                "03_qc": [{"task_id": "qc_gemini", "backend": "agy", "prompt": "audit", "output_file": str(qc_file)}],
+            },
+        })
+        state_same = core.make_initial_state(spec_same, "xmodel1", run_dir, "foreground")
+        self.assertEqual(state_same["tasks"]["sci_gemini"]["author_family"], "gemini")
+        state_same["tasks"]["qc_gemini"]["output_files"] = [str(qc_file)]
+        core.atomic_write_json(run_dir / "spec.json", spec_same)
+        core.atomic_write_json(run_dir / "state.json", state_same)
+        runner = core.CampaignRunner(run_dir)
+        runner._aggregate_qc_summary()
+        summary = core.read_json(run_dir / "03_qc" / "qc_summary.json")
+        self.assertTrue(any("same_model_family_audit" in b["reason"] for b in summary["blocking"]))
+
+        # Independent family (agy gemini -> claude_cli claude) must pass
+        spec_indep = core.normalize_spec({
+            "campaign_name": "indep_fam",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{"task_id": "sci_gemini", "backend": "agy", "prompt": "analyze"}],
+                "03_qc": [{"task_id": "qc_claude", "backend": "claude_cli", "prompt": "audit", "output_file": str(qc_file)}],
+            },
+        })
+        state_indep = core.make_initial_state(spec_indep, "xmodel1", run_dir, "foreground")
+        state_indep["tasks"]["qc_claude"]["output_files"] = [str(qc_file)]
+        core.atomic_write_json(run_dir / "spec.json", spec_indep)
+        core.atomic_write_json(run_dir / "state.json", state_indep)
+        runner2 = core.CampaignRunner(run_dir)
+        runner2._aggregate_qc_summary()
+        summary2 = core.read_json(run_dir / "03_qc" / "qc_summary.json")
+        self.assertEqual(summary2["blocking"], [])
+
+        # Explicit opt-out (enforce_cross_model_qc=False) allows same family
+        spec_optout = core.normalize_spec({
+            "campaign_name": "optout_fam",
+            "project_dir": str(self.root),
+            "enforce_cross_model_qc": False,
+            "stages": {
+                "02_scientists": [{"task_id": "sci_gemini", "backend": "agy", "prompt": "analyze"}],
+                "03_qc": [{"task_id": "qc_gemini", "backend": "agy", "prompt": "audit", "output_file": str(qc_file)}],
+            },
+        })
+        state_optout = core.make_initial_state(spec_optout, "xmodel1", run_dir, "foreground")
+        state_optout["tasks"]["qc_gemini"]["output_files"] = [str(qc_file)]
+        core.atomic_write_json(run_dir / "spec.json", spec_optout)
+        core.atomic_write_json(run_dir / "state.json", state_optout)
+        runner3 = core.CampaignRunner(run_dir)
+        runner3._aggregate_qc_summary()
+        summary3 = core.read_json(run_dir / "03_qc" / "qc_summary.json")
+        self.assertEqual(summary3["blocking"], [])
+
+    def test_bounded_revision_loop_passes_on_round_2(self) -> None:
+        spec_file = self.root / "loop_pass.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "loop_pass",
+            "project_dir": str(self.root),
+            "max_iterations": 3,
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "sci1",
+                    "backend": "shell",
+                    "command": [
+                        sys.executable, "-c",
+                        "import json, sys; open(sys.argv[1], 'w').write(json.dumps({'iter': sys.argv[2], 'fb': sys.argv[3]}))",
+                        "{output_file}", "{iteration}", "{qc_feedback_file}",
+                    ],
+                    "output_file": "02_scientists/sci1.json",
+                }],
+                "03_qc": [{
+                    "task_id": "qc1",
+                    "backend": "shell",
+                    "command": [
+                        sys.executable, "-c",
+                        (
+                            "import json, sys; it = int(sys.argv[2]); "
+                            "payload = {'audited_tasks': ['sci1'], "
+                            "'overall_status': 'pass' if it >= 2 else 'revise', "
+                            "'claims': [{'claim': f'round {it}', 'verdict': 'supported' if it >= 2 else 'needs_rewording'}]}; "
+                            "open(sys.argv[1], 'w').write(json.dumps(payload))"
+                        ),
+                        "{output_file}", "{iteration}",
+                    ],
+                    "output_file": "03_qc/qc1.json",
+                }],
+                "04_final": [{
+                    "task_id": "fin1",
+                    "backend": "shell",
+                    "command": [
+                        sys.executable, "-c",
+                        "import sys; open(sys.argv[1], 'w').write('final ok\\n')",
+                        "{output_file}",
+                    ],
+                    "output_file": "04_final/report.md",
+                }],
+            },
+        }), encoding="utf-8")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["run", str(spec_file), "--job-id", "loop_ok"])
+        self.assertEqual(rc, 0)
+        run_dir = self.root / "_orchestration" / "loop_ok"
+        state = core.read_json(run_dir / "state.json")
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(state["iteration"], 2)
+        self.assertTrue((run_dir / "rounds" / "round_01" / "02_scientists" / "sci1.json").exists())
+        self.assertTrue((run_dir / "03_qc" / "qc_feedback_round_01.json").exists())
+        sci_data = core.read_json(run_dir / "02_scientists" / "sci1.json")
+        self.assertEqual(sci_data["iter"], "2")
+        self.assertIn("qc_feedback_round_01.json", sci_data["fb"])
+        self.assertTrue((run_dir / "04_final" / "report.md").exists())
+
+    def test_bounded_revision_loop_stagnation_stops_early(self) -> None:
+        spec_file = self.root / "loop_stag.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "loop_stag",
+            "project_dir": str(self.root),
+            "max_iterations": 5,
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "sci1",
+                    "backend": "shell",
+                    "command": [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('same\\n')", "{output_file}"],
+                    "output_file": "02_scientists/sci1.txt",
+                }],
+                "03_qc": [{
+                    "task_id": "qc1",
+                    "backend": "shell",
+                    "command": [
+                        sys.executable, "-c",
+                        (
+                            "import json, sys; "
+                            "open(sys.argv[1], 'w').write(json.dumps({'audited_tasks': ['sci1'], "
+                            "'overall_status': 'fail', 'claims': [{'claim': 'bad claim', 'verdict': 'unsupported'}]}))"
+                        ),
+                        "{output_file}",
+                    ],
+                    "output_file": "03_qc/qc1.json",
+                }],
+                "04_final": [{
+                    "task_id": "fin1",
+                    "backend": "shell",
+                    "command": [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('never\\n')", "{output_file}"],
+                    "output_file": "04_final/report.md",
+                }],
+            },
+        }), encoding="utf-8")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["run", str(spec_file), "--job-id", "loop_stag"])
+        self.assertEqual(rc, 3)
+        run_dir = self.root / "_orchestration" / "loop_stag"
+        state = core.read_json(run_dir / "state.json")
+        self.assertEqual(state["status"], "qc_blocked")
+        # Stagnation stops at round 2 instead of burning through all 5 iterations
+        self.assertEqual(state["iteration"], 2)
+        self.assertFalse((run_dir / "04_final" / "report.md").exists())
+
+    def test_foreground_run_and_resume_without_tmux(self) -> None:
+        marker = self.root / "allow_pass.flag"
+        spec_file = self.root / "fg_spec.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "fg_test",
+            "project_dir": str(self.root),
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s1",
+                    "backend": "shell",
+                    "command": [
+                        sys.executable, "-c",
+                        "import pathlib, sys; sys.exit(0 if pathlib.Path(sys.argv[1]).exists() and open(sys.argv[2], 'w').write('ok') else 1)",
+                        str(marker), "{output_file}",
+                    ],
+                    "output_file": "02_scientists/s1.txt",
+                }],
+            },
+        }), encoding="utf-8")
+
+        real_which = shutil.which
+
+        def no_tmux_which(cmd: str, *a: object, **kw: object):
+            if cmd == "tmux":
+                return None
+            return real_which(cmd, *a, **kw)
+
+        with mock.patch("lab_orchestrator.core.shutil.which", side_effect=no_tmux_which):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc1 = cli.main(["run", str(spec_file), "--job-id", "fg_job"])
+            self.assertEqual(rc1, 1)
+            run_dir = self.root / "_orchestration" / "fg_job"
+            state1 = core.read_json(run_dir / "state.json")
+            self.assertEqual(state1["tmux_session"], "foreground")
+            self.assertEqual(state1["status"], "failed")
+
+            marker.write_text("go", encoding="utf-8")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = cli.main(["resume", "fg_job", "--foreground"])
+            self.assertEqual(rc2, 0)
+            state2 = core.read_json(run_dir / "state.json")
+            self.assertEqual(state2["status"], "done")
+
+    def test_doctor_preflight_and_mocked_auto_install(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["doctor", "--json"])
+        self.assertEqual(rc, 0)
+        doc_data = json.loads(buf.getvalue())
+        self.assertTrue(doc_data["ok"])
+
+        spec_file = self.root / "doc_spec.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "doc_test",
+            "project_dir": str(self.root),
+            "required_tools": ["nonexistent_bio_tool_xyz_987"],
+            "pip_packages": ["nonexistent_pkg_xyz_987"],
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s1",
+                    "backend": "shell",
+                    "command": [sys.executable, "-c", "print('hi')"],
+                }],
+            },
+        }), encoding="utf-8")
+
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = cli.main(["doctor", "--spec", str(spec_file), "--json"])
+        self.assertEqual(rc2, 1)
+        rep = json.loads(buf2.getvalue())
+        self.assertFalse(rep["ok"])
+        names = {m["name"] for m in rep["missing_installable"]}
+        self.assertIn("nonexistent_bio_tool_xyz_987", names)
+        self.assertIn("nonexistent_pkg_xyz_987", names)
+
+        # Verify --install-missing --yes invokes pip install safely when mocked
+        called_cmds: list[list[str]] = []
+
+        def fake_subproc_run(cmd, *a, **kw):
+            called_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with mock.patch("lab_orchestrator.core.subprocess.run", side_effect=fake_subproc_run):
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                cli.main(["doctor", "--spec", str(spec_file), "--install-missing", "--yes", "--json"])
+        self.assertTrue(any("pip" in c and "nonexistent_pkg_xyz_987" in c for c in called_cmds))
+
+        # Preflight blocks `run` on missing raw_data_paths
+        bad_raw = self.root / "bad_raw.json"
+        bad_raw.write_text(json.dumps({
+            "campaign_name": "bad_raw",
+            "project_dir": str(self.root),
+            "raw_data_paths": [str(self.root / "does_not_exist.tsv")],
+            "stages": {
+                "02_scientists": [{"task_id": "s1", "backend": "shell", "command": [sys.executable, "-c", "print(1)"]}],
+            },
+        }), encoding="utf-8")
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_bad = cli.main(["run", str(bad_raw), "--job-id", "bad_raw_job"])
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("raw_data_paths", err_buf.getvalue())
+
+    def test_quota_paused_and_resume(self) -> None:
+        flag = self.root / "quota_recovered.flag"
+        spec_file = self.root / "quota_spec.json"
+        spec_file.write_text(json.dumps({
+            "campaign_name": "quota_test",
+            "project_dir": str(self.root),
+            "max_retry_minutes": 0.001,
+            "backoff_schedule": [0.2],
+            "stages": {
+                "02_scientists": [{
+                    "task_id": "s1",
+                    "backend": "shell",
+                    "retry_exit_codes": [75],
+                    "command": [
+                        sys.executable, "-c",
+                        "import pathlib, sys; sys.exit(0 if pathlib.Path(sys.argv[1]).exists() and open(sys.argv[2], 'w').write('ok') else 75)",
+                        str(flag), "{output_file}",
+                    ],
+                    "output_file": "02_scientists/s1.txt",
+                }],
+            },
+        }), encoding="utf-8")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc1 = cli.main(["run", str(spec_file), "--job-id", "quota_job"])
+        self.assertEqual(rc1, 4)
+        run_dir = self.root / "_orchestration" / "quota_job"
+        state1 = core.read_json(run_dir / "state.json")
+        self.assertEqual(state1["status"], "quota_paused")
+        self.assertEqual(state1["tasks"]["s1"]["status"], "quota_paused")
+
+        flag.write_text("ok", encoding="utf-8")
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = cli.main(["resume", "quota_job", "--foreground"])
+        self.assertEqual(rc2, 0)
+        state2 = core.read_json(run_dir / "state.json")
+        self.assertEqual(state2["status"], "done")
+        self.assertEqual(state2["tasks"]["s1"]["status"], "done")
+
+
 if __name__ == "__main__":
     unittest.main()

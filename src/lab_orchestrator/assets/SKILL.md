@@ -33,13 +33,16 @@ By default, `lab-orchestrator` keeps Gemini models on backend `agy` and blocks `
 └── 04_final/          # Stage 4: QC-verified final reports, notebooks, figures, or slides
 ```
 
-## 1. Submit Non-Blocking Campaign
+## 1. Pre-Flight Check & Submit Non-Blocking Campaign
 
 ```bash
+lab-orchestrator doctor --spec /path/to/campaign_spec.json
 lab-orchestrator submit /path/to/campaign_spec.json
+# Or run in the foreground without tmux (macOS, containers, SLURM):
+lab-orchestrator run /path/to/campaign_spec.json
 ```
 
-Returns immediately (<1s) with `job_id`, `run_dir`, and `tmux attach -t lab_<job_id>`. Never poll in a tight shell loop or sleep in a notebook cell.
+`submit` runs a fast preflight check and returns immediately (<1s) with `job_id`, `run_dir`, and `tmux attach -t lab_<job_id>`. Pass `--install-missing` to install declared `required_tools`, `pip_packages`, or `conda_packages` safely before launch. Never poll in a tight shell loop or sleep in a notebook cell.
 
 ## 2. Check Status or Resume
 
@@ -89,9 +92,12 @@ Allowed `verdict` values: `"supported"`, `"needs_rewording"`, `"unsupported"`.
 
 When the Stage 3 QC task runs via `external_handoff`, atomically write `<run_dir>/03_qc/<task_id>_DONE.json` with `"status": "done"` and `"output_files": ["<run_dir>/03_qc/<task_id>_qc.json"]` so the orchestrator aggregates `qc_summary.json` (automatically skipping `*_DONE.json`) and advances to Stage 4 if QC passes.
 
-### Stage 3 QC Stop (`qc_blocked`)
+### Stage 3 QC Stop (`qc_blocked`), Cross-Model Independence & Bounded Revision
 
-If any audited claim has a verdict other than `"supported"`, `overall_status` is not `"pass"`, a Stage 2 task is not listed in any audit's `audited_tasks`, a QC JSON file is unreadable, or zero claims are found, the campaign halts before Stage 4 with status `qc_blocked` (exit code `3`). To continue, either correct the analysis/audit and run `lab-orchestrator resume <job_id>`, or ask the researcher to review and run `lab-orchestrator resume <job_id> --accept-qc "<reason>"`. Models must never invoke `--accept-qc` on their own.
+- **Cross-model QC independence (`enforce_cross_model_qc: true` default):** A Stage 2 LLM task (`gemini` or `claude`) cannot be approved solely by an auditor from the same model family (`same_model_family_audit`).
+- **QC Stop (`qc_blocked`, exit code `3`):** If any audited claim has a verdict other than `"supported"`, `overall_status` is not `"pass"`, a Stage 2 task is missing from `audited_tasks`, a same-family audit conflict occurs, a QC JSON file is unreadable, or zero claims are found, the campaign halts before Stage 4. To continue, either correct the analysis/audit and run `lab-orchestrator resume <job_id>`, or ask the researcher to review and run `lab-orchestrator resume <job_id> --accept-qc "<reason>"`. Models must never invoke `--accept-qc` on their own.
+- **Opt-in bounded revision loop (`max_iterations`, default `1`, range `1..10`):** When `max_iterations > 1`, blocked rounds are archived to `rounds/round_0k/` with feedback written to `03_qc/qc_feedback_round_0k.json`, flagged Stage 2 tasks re-run (well-supported negative or null findings are valid `"supported"` outcomes), and Stage 3 re-audits. The loop stops early at `qc_blocked` on stagnation or when `max_iterations` is reached.
+- **Quota wait pause (`max_retry_minutes`):** Optional cap on continuous retry wait that pauses cleanly in `quota_paused` (exit code `4`), resumable via `lab-orchestrator resume <job_id>`.
 
 ## 5. Collect Approved Deliverables
 

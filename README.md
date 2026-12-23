@@ -62,9 +62,10 @@
 | System | Status |
 | :--- | :--- |
 | Linux with `tmux` | Supported, and tested from start to finish |
-| macOS with `tmux` | Should work. Automated tests run there, but the full `tmux` test runs only on Linux |
+| macOS (with or without `tmux`) | Supported. Use `submit` with `tmux`, or `run` in the foreground without `tmux` |
+| Linux containers / SLURM / CI without `tmux` | Supported via `lab-orchestrator run` and `resume --foreground` |
 | Windows with WSL2 | Should work like Linux, but is not tested yet. Install and sign in to `agy` and `claude` inside WSL |
-| Windows without WSL2, or any system without `tmux` | Not supported yet |
+| Native Windows without WSL2 | Not supported yet |
 
 A computer that goes to sleep pauses the campaign, so turn off automatic sleep for long runs.
 
@@ -84,14 +85,16 @@ Usage counts against your own accounts and their limits. Plans and requirements 
 
 Install any program that your `shell` tasks call, such as IQ-TREE, Foldseek, PyMOL, or R, along with the Python packages your own scripts import. A GPU is needed only if one of those programs needs it. If `nvidia-smi` is present, `status` also shows GPU use.
 
-### Check your setup
+### Check your setup (`doctor`)
+
+Run `lab-orchestrator doctor` to verify Python, `tmux`, GPU telemetry, `agy` login status, `claude` CLI, and (with `--spec`) all campaign data paths, model routing, cross-model QC independence, and required tools/packages:
 
 ```bash
-python3 --version
-tmux -V
-agy --version && agy models    # if you use Gemini: the models you plan to use should be listed
-claude --version               # if you use Claude Code CLI
+lab-orchestrator doctor
+lab-orchestrator doctor --spec campaign.json --install-missing
 ```
+
+`--install-missing` asks for confirmation (`[y/N]`, or pass `--yes`) before running `pip`, `conda`/`mamba`, `brew`, or passwordless `sudo -n apt-get`, and prints manual commands whenever interactive elevation would be required. `submit` and `run` also run a fast preflight check automatically (disable with `--skip-preflight`).
 
 ## Installation
 
@@ -318,11 +321,21 @@ The reason and the accepted problems are recorded in `state.json` and shown by `
 
 `lab-orchestrator` checks that each task is listed. It cannot judge how thorough an audit was, so ask for at least one claim per task.
 
-### Keep the auditor independent
+### Keep the auditor independent (enforced by default)
 
-**`lab-orchestrator` does not check which model wrote a result and which one audited it.** If you give both jobs to the same model, the audit can still pass. When you write a campaign, have Claude audit Gemini's work and Gemini audit Claude's, as in the [default model routing](#default-model-routing-policy) and the example from `init-example`.
+By default (`"enforce_cross_model_qc": true`), `lab-orchestrator` records each task's `author_family` (`gemini`, `claude`, `shell`, or `external`) and **blocks at `qc_blocked` (`same_model_family_audit`)** if a Stage 2 LLM task (`gemini` or `claude`) is audited only by the same model family in Stage 3. Have Claude audit Gemini's work and Gemini audit Claude's, as in the [default model routing](#default-model-routing-policy) and the example from `init-example`. Set `"enforce_cross_model_qc": false` in `spec.json` only if you intentionally want single-family review.
 
-If a tool runs out of quota or is unavailable, the campaign waits or stops. It never hands the task to a different model by itself.
+### Bounded QC revision loop (`max_iterations`)
+
+By default (`"max_iterations": 1`), any Stage 3 QC issue stops immediately at `qc_blocked`. To allow bounded automated revision before stopping, set `"max_iterations": 2` (up to `10`) in `spec.json`:
+
+1. When Stage 3 blocks on round `k`, `lab-orchestrator` archives `02_scientists/` and `03_qc/` into `rounds/round_0k/` and writes `03_qc/qc_feedback_round_0k.json`.
+2. Flagged Stage 2 tasks re-run with the QC feedback file path injected into `{qc_feedback_file}` (explicitly noting that well-supported negative or null findings are valid `supported` outcomes).
+3. Stage 3 re-audits from scratch. If the exact same blocking issues repeat across consecutive rounds (stagnation) or `max_iterations` is reached, the campaign halts at `qc_blocked` (exit code `3`).
+
+### Quota wait pause (`max_retry_minutes`)
+
+By default, transient rate-limit and quota errors retry with exponential backoff indefinitely. Set `"max_retry_minutes": 60` (at campaign or task level) to pause cleanly with status `quota_paused` (exit code `4`) once continuous retry wait reaches that limit. Resume later with `lab-orchestrator resume <job_id>`.
 
 ## Outputs and checkpoint protection (`resume_files`)
 
@@ -348,9 +361,11 @@ List only true checkpoints, because nothing checks that they were updated. Decla
 
 | Command | What it does |
 | :--- | :--- |
-| `submit <spec.json> [--job-id ID]` | Start a detached campaign |
-| `status <job_id> [--json] [--tail N]` | Show progress, process health, system load, and recent log lines |
-| `resume <job_id> [--force]` | Continue from the last saved state. `--force` stops a running session first |
+| `doctor [--spec FILE] [--install-missing] [--yes] [--json]` | Run pre-flight environment and campaign dependency checks, optionally installing missing tools/packages |
+| `submit <spec.json> [--job-id ID] [--install-missing] [--yes] [--skip-preflight]` | Pre-check and start a detached `tmux` campaign |
+| `run <spec.json> [--job-id ID] [--install-missing] [--yes] [--skip-preflight]` | Pre-check and run a campaign in the foreground without `tmux` |
+| `status <job_id> [--json] [--tail N]` | Show progress, round number, process health, system load, and recent log lines |
+| `resume <job_id> [--foreground] [--force]` | Continue from the last saved state (including `quota_paused`). `--foreground` runs without `tmux`; `--force` stops a running session first |
 | `resume <job_id> --accept-qc "<reason>"` | Continue past a QC stop. **Human researchers only** |
 | `collect <job_id> [--json]` | Show QC totals and output paths. Files count as approved only when the campaign is `done` |
 | `cancel <job_id>` | Stop the session and its worker processes |

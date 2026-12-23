@@ -17,6 +17,8 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import hashlib
+import importlib.metadata
+import importlib.util
 import json
 import os
 import random
@@ -71,6 +73,35 @@ def resolve_agy_model(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) ->
             "or 'claude_cli' (or set allow_non_gemini_on_agy=true to override)."
         )
     return model
+
+
+def _infer_model_family(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) -> str:
+    """Infer the model family ('gemini', 'claude', 'shell', 'external') for cross-model QC checks."""
+    explicit = task.get("model_family")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    backend = task.get("backend")
+    if backend == "agy":
+        model = str(task.get("model") or DEFAULT_AGY_MODELS.get(stage, "gemini-4-neon-high")).strip().lower()
+        if model.startswith("claude"):
+            return "claude"
+        return "gemini"
+    if backend == "claude_cli":
+        return "claude"
+    if backend == "shell":
+        return "shell"
+    if backend == "external_handoff":
+        target = str(task.get("target_app") or "").lower()
+        if "claude" in target:
+            return "claude"
+        if "gemini" in target or "antigravity" in target:
+            return "gemini"
+        return "external"
+    return "unknown"
+
+
+class _QuotaPausedError(Exception):
+    """Raised when continuous transient retry wait reaches max_retry_minutes."""
 
 
 def _unwrap_qc_json(data: Any) -> Any:
@@ -894,6 +925,34 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"spec.json 'backoff_schedule' entries must be positive numbers (got {item!r}).")
         backoff_schedule.append(float(item))
 
+    max_iterations = _validate_positive_int("max_iterations", raw_spec.get("max_iterations", 1))
+    if max_iterations > 10:
+        raise ValueError(f"spec.json 'max_iterations' must be between 1 and 10 (got {max_iterations}).")
+
+    enforce_cross_model_qc = raw_spec.get("enforce_cross_model_qc", True)
+    if not isinstance(enforce_cross_model_qc, bool):
+        raise ValueError("spec.json 'enforce_cross_model_qc' must be a boolean.")
+
+    max_retry_minutes_in = raw_spec.get("max_retry_minutes")
+    if max_retry_minutes_in is not None:
+        if isinstance(max_retry_minutes_in, bool) or not isinstance(max_retry_minutes_in, (int, float)) or float(max_retry_minutes_in) <= 0:
+            raise ValueError(f"spec.json 'max_retry_minutes' must be a positive number or null (got {max_retry_minutes_in!r}).")
+        max_retry_minutes: Optional[float] = float(max_retry_minutes_in)
+    else:
+        max_retry_minutes = None
+
+    def _validate_str_list(field_name: str) -> List[str]:
+        val = raw_spec.get(field_name, [])
+        if val is None:
+            return []
+        if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+            raise ValueError(f"spec.json '{field_name}' must be a list of non-empty strings.")
+        return [x.strip() for x in val]
+
+    required_tools = _validate_str_list("required_tools")
+    pip_packages = _validate_str_list("pip_packages")
+    conda_packages = _validate_str_list("conda_packages")
+
     normalized_stages: Dict[str, List[Dict[str, Any]]] = {}
     seen_ids: Dict[str, int] = {}
     valid_backends = {"agy", "claude_cli", "shell", "external_handoff"}
@@ -970,6 +1029,12 @@ def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
     spec["backoff_schedule"] = backoff_schedule
     spec["external_poll_seconds"] = ext_poll
     spec["raw_data_paths"] = list(raw_data_paths)
+    spec["max_iterations"] = max_iterations
+    spec["enforce_cross_model_qc"] = enforce_cross_model_qc
+    spec["max_retry_minutes"] = max_retry_minutes
+    spec["required_tools"] = required_tools
+    spec["pip_packages"] = pip_packages
+    spec["conda_packages"] = conda_packages
     return spec
 
 
@@ -983,6 +1048,7 @@ def make_initial_state(spec: Dict[str, Any], job_id: str, run_dir: Path, tmux_se
                 "task_id": tid,
                 "stage": stage_name,
                 "backend": t["backend"],
+                "author_family": _infer_model_family(stage_name, t, spec),
                 "role": t.get("role", ""),
                 "status": "pending",
                 "pid": None,
@@ -1009,6 +1075,9 @@ def make_initial_state(spec: Dict[str, Any], job_id: str, run_dir: Path, tmux_se
         "orchestrator_pid_starttime": None,
         "status": "pending",
         "current_stage": None,
+        "iteration": 1,
+        "iteration_history": [],
+        "latest_qc_feedback": None,
         "created_at": now,
         "updated_at": now,
         "heartbeat_at": now,
@@ -1032,11 +1101,20 @@ def tier_instruction_prefix(stage: str, task: Dict[str, Any], ctx: Dict[str, str
             "and objective verification criteria.\n\n"
         )
     if stage == "02_scientists":
+        feedback_line = ""
+        if ctx.get("qc_feedback_file"):
+            feedback_line = (
+                f"REVISION ROUND {ctx.get('iteration', '1')}: Read the Stage 3 QC feedback file at "
+                f"{ctx['qc_feedback_file']} and address every flagged issue directly from the raw data. "
+                "Note that well-supported negative or null findings are valid 'supported' scientific outcomes; "
+                "never fabricate support for an unsupported claim.\n"
+            )
         return (
             "ROLE: Stage 2 Parallel Scientist Worker.\n"
             f"Ground every computation, statistic, and claim directly in the raw files on disk:\n{raw_block}\n"
             "Never rely solely on another agent's summary. Cite exact file paths, sample sizes, "
             "effect sizes, test statistics, and null controls.\n"
+            f"{feedback_line}"
             f"Save your structured output to {ctx['output_file']}.\n\n"
         )
     if stage == "03_qc":
@@ -1135,6 +1213,8 @@ class CampaignRunner:
             "qc_dir": str(self.run_dir / "03_qc"),
             "final_dir": str(self.run_dir / "04_final"),
             "logs_dir": str(self.run_dir / "logs"),
+            "iteration": str(self.state.get("iteration", 1)),
+            "qc_feedback_file": str(self.state.get("latest_qc_feedback") or ""),
         }
         raw_list = [safe_substitute(str(p), base) for p in (task.get("raw_inputs") or self.spec.get("raw_data_paths") or [])]
         base["raw_files"] = ", ".join(raw_list)
@@ -1465,6 +1545,10 @@ class CampaignRunner:
 
         retry_attempt = self.state["tasks"][task_id].get("retries", 0)
         max_non_transient = int(task.get("max_non_transient_retries", 2))
+        max_retry_min = task.get("max_retry_minutes")
+        if max_retry_min is None:
+            max_retry_min = self.spec.get("max_retry_minutes")
+        retry_window_start: Optional[float] = None
         non_transient_count = 0
         strict_outputs = bool(task.get("strict_outputs", True))
         protected, external_fps = self._classify_protected_outputs(task, outputs)
@@ -1535,6 +1619,14 @@ class CampaignRunner:
                         if non_transient_count > max_non_transient:
                             raise RuntimeError(f"{backend} failed after {non_transient_count} non-transient attempts (exit {rc}): {tail.strip()[-400:]}")
                     sleep_s = self._compute_backoff(retry_attempt)
+                    if err_kind == "transient" and max_retry_min is not None:
+                        if retry_window_start is None:
+                            retry_window_start = time.monotonic()
+                        if (time.monotonic() - retry_window_start) + sleep_s >= float(max_retry_min) * 60.0:
+                            raise _QuotaPausedError(
+                                f"{backend} task '{task_id}' paused after reaching max_retry_minutes={max_retry_min} "
+                                f"(last exit {rc}). Run `lab-orchestrator resume {self.state['job_id']}` to continue."
+                            )
                     retry_attempt += 1
                     err_msg = f"{err_kind} error (exit {rc}); sleeping {sleep_s:.1f}s before retry #{retry_attempt}"
                     self.log(f"[{task_id}] {err_msg}")
@@ -1569,6 +1661,10 @@ class CampaignRunner:
         retry_exit_codes = task.get("retry_exit_codes", [75, 124])
         retry_on_failure = bool(task.get("retry_on_failure", False))
         max_retries = task.get("max_retries")  # None means unlimited for transient errors
+        max_retry_min = task.get("max_retry_minutes")
+        if max_retry_min is None:
+            max_retry_min = self.spec.get("max_retry_minutes")
+        retry_window_start: Optional[float] = None
         retry_attempt = self.state["tasks"][task_id].get("retries", 0)
         strict_outputs = bool(task.get("strict_outputs", True))
         has_declared_outputs = bool(task.get("output_file") or task.get("output_files"))
@@ -1628,6 +1724,14 @@ class CampaignRunner:
                 should_retry = (err_kind == "transient") or retry_on_failure
                 if should_retry and (max_retries is None or retry_attempt < int(max_retries)):
                     sleep_s = self._compute_backoff(retry_attempt)
+                    if err_kind == "transient" and max_retry_min is not None:
+                        if retry_window_start is None:
+                            retry_window_start = time.monotonic()
+                        if (time.monotonic() - retry_window_start) + sleep_s >= float(max_retry_min) * 60.0:
+                            raise _QuotaPausedError(
+                                f"Shell task '{task_id}' paused after reaching max_retry_minutes={max_retry_min} "
+                                f"(last exit {rc}). Run `lab-orchestrator resume {self.state['job_id']}` to continue."
+                            )
                     retry_attempt += 1
                     err_msg = f"shell exit {rc} ({err_kind}); sleeping {sleep_s:.1f}s before retry #{retry_attempt}"
                     self.log(f"[{task_id}] {err_msg}")
@@ -1808,6 +1912,22 @@ class CampaignRunner:
                 return False
             self.log(f"[{task_id}] Completed successfully.")
             return True
+        except _QuotaPausedError as exc:
+            err_str = str(exc)
+            self.log(f"[{task_id}] QUOTA PAUSED: {err_str}")
+            with self.lock:
+                self._quota_paused = True
+            self.update_task(
+                task_id,
+                status="quota_paused",
+                pid=None,
+                pgid=None,
+                pid_starttime=None,
+                boot_id=None,
+                proc_token=None,
+                last_error=err_str,
+            )
+            return False
         except Exception as exc:
             err_str = str(exc)
             self.log(f"[{task_id}] FAILED: {err_str}")
@@ -1933,17 +2053,19 @@ class CampaignRunner:
         audits = []
         blocking: List[Dict[str, str]] = []
         covered_sci_ids: set[str] = set()
+        auditor_families_by_sci: Dict[str, set[str]] = {}
 
-        def _collect_audited_ids(val: Any) -> None:
+        def _collect_audited_ids(val: Any, target: set[str]) -> None:
             if isinstance(val, str) and val.strip():
-                covered_sci_ids.add(val.strip())
+                target.add(val.strip())
             elif isinstance(val, list):
                 for item in val:
                     if isinstance(item, str) and item.strip():
-                        covered_sci_ids.add(item.strip())
+                        target.add(item.strip())
 
         for t in qc_tasks:
             tid = t["task_id"]
+            qc_default_family = _infer_model_family("03_qc", t, self.spec)
             claims_seen = 0
             outs = self.state["tasks"][tid].get("output_files", [])
             for p_str in outs:
@@ -1955,8 +2077,12 @@ class CampaignRunner:
                         data = _unwrap_qc_json(read_json(p))
                         if not isinstance(data, dict):
                             raise ValueError("QC JSON root is not an object")
-                        _collect_audited_ids(data.get("audited_task"))
-                        _collect_audited_ids(data.get("audited_tasks"))
+                        file_covered: set[str] = set()
+                        _collect_audited_ids(data.get("audited_task"), file_covered)
+                        _collect_audited_ids(data.get("audited_tasks"), file_covered)
+                        file_auditor_family = (
+                            str(data.get("auditor_family") or "").strip().lower() or qc_default_family
+                        )
                         claims = data.get("claims")
                         overall = str(data.get("overall_status", "unknown")).lower().strip()
                         task_counts = {"supported": 0, "needs_rewording": 0, "unsupported": 0}
@@ -1970,8 +2096,8 @@ class CampaignRunner:
                             for c in claims:
                                 claims_seen += 1
                                 c = c if isinstance(c, dict) else {}
-                                _collect_audited_ids(c.get("audited_task"))
-                                _collect_audited_ids(c.get("task_id"))
+                                _collect_audited_ids(c.get("audited_task"), file_covered)
+                                _collect_audited_ids(c.get("task_id"), file_covered)
                                 v = str(c.get("verdict", "")).lower().strip()
                                 if v in counts:
                                     counts[v] += 1
@@ -1988,9 +2114,14 @@ class CampaignRunner:
                                 "reason": f"no audited claims in {p.name}",
                                 "claim": "",
                             })
+                        covered_sci_ids.update(file_covered)
+                        for sid in file_covered:
+                            auditor_families_by_sci.setdefault(sid, set()).add(file_auditor_family)
                         audits.append({
                             "task_id": tid,
                             "file": str(p),
+                            "auditor_family": file_auditor_family,
+                            "audited_tasks": sorted(file_covered),
                             "overall_status": overall,
                             "counts": task_counts,
                         })
@@ -2005,6 +2136,7 @@ class CampaignRunner:
                 blocking.append({"task_id": tid, "reason": "no audited claims found", "claim": ""})
 
         # Ensure every Stage 2 scientist task was explicitly covered by at least one QC audit
+        # and (when enforce_cross_model_qc is enabled) audited by an independent model family
         sci_tasks = self.spec["stages"].get("02_scientists", [])
         if sci_tasks and self.spec.get("require_qc_coverage", True):
             for st_task in sci_tasks:
@@ -2015,9 +2147,25 @@ class CampaignRunner:
                         "reason": f"missing QC audit coverage for Stage 2 task '{sid}'",
                         "claim": "",
                     })
+        if sci_tasks and self.spec.get("enforce_cross_model_qc", True):
+            for st_task in sci_tasks:
+                sid = st_task["task_id"]
+                author_fam = _infer_model_family("02_scientists", st_task, self.spec)
+                if author_fam in ("gemini", "claude"):
+                    aud_fams = auditor_families_by_sci.get(sid, set())
+                    if aud_fams and aud_fams == {author_fam}:
+                        blocking.append({
+                            "task_id": "03_qc",
+                            "reason": (
+                                f"same_model_family_audit: Stage 2 task '{sid}' ({author_fam}) "
+                                f"was audited only by {author_fam}"
+                            ),
+                            "claim": "",
+                        })
 
         summary = {
             "job_id": self.state["job_id"],
+            "iteration": int(self.state.get("iteration", 1)),
             "generated_at": utc_now_iso(),
             "totals": counts,
             "audits": audits,
@@ -2030,7 +2178,83 @@ class CampaignRunner:
                 self.state.pop("qc_override", None)
         self.save_state()
 
-    def _qc_gate_blocks(self) -> bool:
+    @staticmethod
+    def _blocking_signature(blocking: List[Dict[str, str]]) -> List[List[str]]:
+        return sorted(
+            [str(b.get("task_id", "")), str(b.get("reason", "")), str(b.get("claim", ""))]
+            for b in blocking
+        )
+
+    def _archive_iteration_round(self, round_num: int, blocking: List[Dict[str, str]]) -> Path:
+        """Archive Round `round_num` Stage 2/3 artifacts to rounds/round_0k/ and write QC feedback JSON."""
+        round_dir = self.run_dir / "rounds" / f"round_{round_num:02d}"
+        for st_name in ("02_scientists", "03_qc"):
+            src_dir = self.run_dir / st_name
+            dst_dir = round_dir / st_name
+            if not src_dir.exists():
+                continue
+            for item in src_dir.rglob("*"):
+                if not item.is_file() or ".stale" in item.parts:
+                    continue
+                rel = item.relative_to(src_dir)
+                target = dst_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(item), str(target))
+
+        feedback_path = self.run_dir / "03_qc" / f"qc_feedback_round_{round_num:02d}.json"
+        feedback_payload = {
+            "job_id": self.state["job_id"],
+            "round": round_num,
+            "generated_at": utc_now_iso(),
+            "blocking": blocking,
+            "qc_summary": self.state.get("qc_summary"),
+            "guidance": (
+                "Address every blocking issue directly from the raw data on disk. "
+                "Well-supported negative or null findings are valid 'supported' scientific outcomes; "
+                "never fabricate support for an unsupported claim."
+            ),
+        }
+        atomic_write_json(feedback_path, feedback_payload)
+        return feedback_path
+
+    def _select_flagged_stage2_tasks(self, blocking: List[Dict[str, str]]) -> set[str]:
+        """Return Stage 2 task IDs implicated by blocking issues (plus their same-stage dependents)."""
+        sci_tasks = self.spec["stages"].get("02_scientists", [])
+        all_sci_ids = {t["task_id"] for t in sci_tasks}
+        if not all_sci_ids:
+            return set()
+
+        flagged: set[str] = set()
+        audits = self.state.get("qc_summary", {}).get("audits", [])
+        failing_qc_tids = {b.get("task_id", "") for b in blocking}
+        for b in blocking:
+            blob = f"{b.get('reason', '')} {b.get('claim', '')}"
+            for sid in all_sci_ids:
+                if sid in blob:
+                    flagged.add(sid)
+        for a in audits:
+            if a.get("task_id") in failing_qc_tids or a.get("overall_status") != "pass":
+                for sid in a.get("audited_tasks", []) or []:
+                    if sid in all_sci_ids:
+                        flagged.add(sid)
+
+        if not flagged:
+            flagged = set(all_sci_ids)
+
+        # Propagate to same-stage dependents
+        changed = True
+        while changed:
+            changed = False
+            for t in sci_tasks:
+                tid = t["task_id"]
+                if tid in flagged:
+                    continue
+                if any(d in flagged for d in t.get("depends_on", [])):
+                    flagged.add(tid)
+                    changed = True
+        return flagged
+
+    def _qc_gate_blocks(self, finalize_stop: bool = True) -> bool:
         """Stop before Stage 4 unless every audited claim is supported or a person accepted the QC result."""
         blocking = self.state.get("qc_summary", {}).get("blocking", [])
         if not blocking:
@@ -2039,6 +2263,8 @@ class CampaignRunner:
         if override and override.get("accepted") == blocking:
             self.log(f"QC STOP overridden by a person: {override['reason']} ({len(blocking)} unresolved issue(s)).")
             return False
+        if not finalize_stop:
+            return True
         with self.lock:
             self.state["status"] = "qc_blocked"
             self.state["orchestrator_pid"] = None
@@ -2052,118 +2278,235 @@ class CampaignRunner:
         )
         return True
 
+    def _run_single_stage(self, stage_name: str, upstream_changed: bool) -> Tuple[bool, bool, Optional[int]]:
+        """Execute one stage with invalidation, planting protection, and cancel/quota/failure handling.
+
+        Returns (stage_ok, stage_ran_any, early_exit_code).
+        """
+        tasks = self.spec["stages"].get(stage_name, [])
+        with self.lock:
+            self.state["current_stage"] = stage_name
+        self.save_state()
+
+        if not tasks:
+            self.log(f"Stage {stage_name}: no tasks configured; advancing.")
+            return True, False, None
+
+        pending_inv = list(self.state.get("invalidate_stages") or [])
+        if upstream_changed or stage_name in pending_inv:
+            self.log(f"Upstream stage re-executed; invalidating Stage {stage_name} checkpoints.")
+            stage_dir = self.run_dir / stage_name
+            with self.lock:
+                for t in tasks:
+                    ts = self.state["tasks"][t["task_id"]]
+                    ts["status"] = "pending"
+                    ts["ended_at"] = None
+                    ts["last_error"] = None
+                    ts["output_files"] = []
+                if stage_name == "03_qc":
+                    self.state.pop("qc_override", None)
+                if stage_name in pending_inv:
+                    self.state["invalidate_stages"] = [s for s in pending_inv if s != stage_name]
+            self.save_state()
+            if self.resume or int(self.state.get("iteration", 1)) > 1:
+                for t in tasks:
+                    _archive_file(stage_dir / f"{t['task_id']}_DONE.json", stage_dir)
+                    if stage_name == "03_qc":
+                        for p in self.expected_output_paths(t):
+                            try:
+                                p.resolve().relative_to(stage_dir.resolve())
+                                _archive_file(p, stage_dir)
+                            except ValueError:
+                                pass
+
+        if stage_name == "02_scientists":
+            workers = self.spec.get("max_parallel_scientists", 4)
+        elif stage_name == "03_qc":
+            workers = self.spec.get("max_parallel_qc", 2)
+        else:
+            workers = 1
+
+        # Snapshot 03_qc/ recursively before Stage 1 or Stage 2 so any verdict/DONE file planted is archived
+        qc_pre_snap: Dict[Path, Tuple[int, int]] = {}
+        qc_dir = self.run_dir / "03_qc"
+        if stage_name in ("01_plan", "02_scientists") and qc_dir.exists():
+            for p in qc_dir.rglob("*"):
+                if p.is_file() and ".stale" not in p.parts:
+                    st_p = p.stat()
+                    qc_pre_snap[p.resolve()] = (st_p.st_mtime_ns, st_p.st_size)
+
+        self.log(
+            f"--- Entering Stage {stage_name} (round {self.state.get('iteration', 1)}, "
+            f"{len(tasks)} task(s), max_workers={workers}) ---"
+        )
+        ok = self._run_stage_dag(stage_name, tasks, max_workers=workers)
+        if stage_name in ("01_plan", "02_scientists") and qc_dir.exists():
+            for p in list(qc_dir.rglob("*")):
+                if p.is_file() and ".stale" not in p.parts:
+                    st_p = p.stat()
+                    sig = (st_p.st_mtime_ns, st_p.st_size)
+                    if qc_pre_snap.get(p.resolve()) != sig:
+                        archived = _archive_file(p, qc_dir)
+                        if archived is not None:
+                            self.log(f"Archived file planted into 03_qc/ during {stage_name}: {p.name} -> {archived.name}")
+        ran_any = bool(getattr(self, "_last_stage_ran_any", False))
+        if stage_name == "03_qc":
+            self._aggregate_qc_summary()
+
+        if self._is_cancelling():
+            with self.lock:
+                self.state["status"] = "cancelled"
+                self.state["orchestrator_pid"] = None
+                self.state["orchestrator_pid_starttime"] = None
+                for t in self.state["tasks"].values():
+                    if t["status"] in ("running", "waiting_retry", "awaiting_external"):
+                        t["status"] = "cancelled"
+                        t["pid"] = None
+                        t["pgid"] = None
+                        t["pid_starttime"] = None
+                        t["boot_id"] = None
+                        t["proc_token"] = None
+            self.save_state()
+            self.log("Campaign cancelled cleanly.")
+            return False, ran_any, 130
+
+        if not ok and getattr(self, "_quota_paused", False):
+            with self.lock:
+                self.state["status"] = "quota_paused"
+                self.state["orchestrator_pid"] = None
+                self.state["orchestrator_pid_starttime"] = None
+            self.save_state()
+            self.log(
+                f"Stage {stage_name} paused due to max_retry_minutes quota limit. "
+                f"Run `lab-orchestrator resume {self.state['job_id']}` when quota recovers."
+            )
+            return False, ran_any, 4
+
+        if not ok:
+            with self.lock:
+                self.state["status"] = "failed"
+                self.state["orchestrator_pid"] = None
+                self.state["orchestrator_pid_starttime"] = None
+            self.save_state()
+            self.log(f"Stage {stage_name} failed; stopping campaign. Inspect logs and run `lab-orchestrator resume {self.state['job_id']}` after fixing.")
+            return False, ran_any, 1
+
+        return True, ran_any, None
+
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
+        self._quota_paused = False
 
         with self.lock:
             self.state["orchestrator_pid"] = os.getpid()
             self.state["orchestrator_pid_starttime"] = _get_pid_starttime(os.getpid())
             self.state["orchestrator_boot_id"] = _get_boot_id()
             self.state["status"] = "running"
+            self.state.setdefault("iteration", 1)
+            self.state.setdefault("iteration_history", [])
+            self.state.setdefault("latest_qc_feedback", None)
         self.save_state()
         self.log(f"=== Campaign '{self.spec['campaign_name']}' ({self.state['job_id']}) {'RESUMED' if self.resume else 'STARTED'} (PID={os.getpid()}) ===")
 
         try:
             upstream_changed = False
-            for stage_name in STAGES_ORDER:
-                tasks = self.spec["stages"].get(stage_name, [])
-                with self.lock:
-                    self.state["current_stage"] = stage_name
-                self.save_state()
+            max_iterations = int(self.spec.get("max_iterations", 1))
 
-                if not tasks:
-                    self.log(f"Stage {stage_name}: no tasks configured; advancing.")
-                    continue
+            # Stage 1: Planning
+            ok, ran_any, exit_code = self._run_single_stage("01_plan", upstream_changed)
+            if exit_code is not None:
+                return exit_code
+            if ran_any:
+                upstream_changed = True
 
-                # If an upstream stage re-executed (now or before an earlier crash), invalidate this stage and archive stale artifacts
-                pending_inv = list(self.state.get("invalidate_stages") or [])
-                if upstream_changed or stage_name in pending_inv:
-                    self.log(f"Upstream stage re-executed; invalidating Stage {stage_name} checkpoints.")
-                    stage_dir = self.run_dir / stage_name
+            # Stages 2 + 3: Scientists & QC (with optional bounded revision loop when max_iterations > 1)
+            while True:
+                ok, ran_any, exit_code = self._run_single_stage("02_scientists", upstream_changed)
+                if exit_code is not None:
+                    return exit_code
+                if ran_any:
+                    upstream_changed = True
+
+                ok, ran_any, exit_code = self._run_single_stage("03_qc", upstream_changed)
+                if exit_code is not None:
+                    return exit_code
+                if ran_any:
+                    upstream_changed = True
+
+                qc_tasks = self.spec["stages"].get("03_qc", [])
+                if qc_tasks and self._qc_gate_blocks(finalize_stop=False):
+                    blocking = self.state.get("qc_summary", {}).get("blocking", [])
+                    current_iter = int(self.state.get("iteration", 1))
+                    cur_sig = self._blocking_signature(blocking)
+                    history = list(self.state.get("iteration_history") or [])
+                    prev_sig = history[-1].get("blocking_signature") if history else None
+                    stagnated = (prev_sig is not None) and (prev_sig == cur_sig)
+
+                    if current_iter >= max_iterations or stagnated or not self.spec["stages"].get("02_scientists"):
+                        if stagnated:
+                            self.log(
+                                f"QC revision loop stopped early at round {current_iter}: "
+                                "blocking issues stagnated (identical to previous round)."
+                            )
+                        self._qc_gate_blocks(finalize_stop=True)
+                        return 3
+
+                    # Archive round artifacts, write QC feedback, reset flagged Stage 2 & all Stage 3 tasks
+                    feedback_path = self._archive_iteration_round(current_iter, blocking)
+                    flagged_sci = self._select_flagged_stage2_tasks(blocking)
+                    self.log(
+                        f"QC round {current_iter}/{max_iterations} blocked ({len(blocking)} issue(s)); "
+                        f"starting revision round {current_iter + 1} for Stage 2 task(s): {sorted(flagged_sci)}"
+                    )
+                    sci_dir = self.run_dir / "02_scientists"
+                    qc_dir = self.run_dir / "03_qc"
                     with self.lock:
-                        for t in tasks:
-                            ts = self.state["tasks"][t["task_id"]]
+                        history.append({
+                            "round": current_iter,
+                            "ended_at": utc_now_iso(),
+                            "blocking_count": len(blocking),
+                            "blocking_signature": cur_sig,
+                            "flagged_tasks": sorted(flagged_sci),
+                            "feedback_file": str(feedback_path),
+                        })
+                        self.state["iteration_history"] = history
+                        self.state["iteration"] = current_iter + 1
+                        self.state["latest_qc_feedback"] = str(feedback_path)
+                        self.state.pop("qc_override", None)
+                        for sid in flagged_sci:
+                            ts = self.state["tasks"][sid]
                             ts["status"] = "pending"
                             ts["ended_at"] = None
                             ts["last_error"] = None
                             ts["output_files"] = []
-                        if stage_name == "03_qc":
-                            self.state.pop("qc_override", None)
-                        if stage_name in pending_inv:
-                            self.state["invalidate_stages"] = [s for s in pending_inv if s != stage_name]
+                        for qt in qc_tasks:
+                            ts = self.state["tasks"][qt["task_id"]]
+                            ts["status"] = "pending"
+                            ts["ended_at"] = None
+                            ts["last_error"] = None
+                            ts["output_files"] = []
                     self.save_state()
-                    if self.resume:
-                        for t in tasks:
-                            _archive_file(stage_dir / f"{t['task_id']}_DONE.json", stage_dir)
-                            if stage_name == "03_qc":
-                                for p in self.expected_output_paths(t):
-                                    try:
-                                        p.resolve().relative_to(stage_dir.resolve())
-                                        _archive_file(p, stage_dir)
-                                    except ValueError:
-                                        pass
 
-                if stage_name == "02_scientists":
-                    workers = self.spec.get("max_parallel_scientists", 4)
-                elif stage_name == "03_qc":
-                    workers = self.spec.get("max_parallel_qc", 2)
-                else:
-                    workers = 1
+                    for t in self.spec["stages"].get("02_scientists", []):
+                        if t["task_id"] in flagged_sci:
+                            _archive_file(sci_dir / f"{t['task_id']}_DONE.json", sci_dir)
+                    for qt in qc_tasks:
+                        _archive_file(qc_dir / f"{qt['task_id']}_DONE.json", qc_dir)
+                        for p in self.expected_output_paths(qt):
+                            try:
+                                p.resolve().relative_to(qc_dir.resolve())
+                                _archive_file(p, qc_dir)
+                            except ValueError:
+                                pass
+                    upstream_changed = False
+                    continue
+                break
 
-                # Snapshot 03_qc/ recursively before Stage 1 or Stage 2 so any verdict/DONE file planted is archived
-                qc_pre_snap: Dict[Path, Tuple[int, int]] = {}
-                qc_dir = self.run_dir / "03_qc"
-                if stage_name in ("01_plan", "02_scientists") and qc_dir.exists():
-                    for p in qc_dir.rglob("*"):
-                        if p.is_file() and ".stale" not in p.parts:
-                            st_p = p.stat()
-                            qc_pre_snap[p.resolve()] = (st_p.st_mtime_ns, st_p.st_size)
-
-                self.log(f"--- Entering Stage {stage_name} ({len(tasks)} task(s), max_workers={workers}) ---")
-                ok = self._run_stage_dag(stage_name, tasks, max_workers=workers)
-                if stage_name in ("01_plan", "02_scientists") and qc_dir.exists():
-                    for p in list(qc_dir.rglob("*")):
-                        if p.is_file() and ".stale" not in p.parts:
-                            st_p = p.stat()
-                            sig = (st_p.st_mtime_ns, st_p.st_size)
-                            if qc_pre_snap.get(p.resolve()) != sig:
-                                archived = _archive_file(p, qc_dir)
-                                if archived is not None:
-                                    self.log(f"Archived file planted into 03_qc/ during {stage_name}: {p.name} -> {archived.name}")
-                if getattr(self, "_last_stage_ran_any", False):
-                    upstream_changed = True
-                if stage_name == "03_qc":
-                    self._aggregate_qc_summary()
-
-                if self._is_cancelling():
-                    with self.lock:
-                        self.state["status"] = "cancelled"
-                        self.state["orchestrator_pid"] = None
-                        self.state["orchestrator_pid_starttime"] = None
-                        for t in self.state["tasks"].values():
-                            if t["status"] in ("running", "waiting_retry", "awaiting_external"):
-                                t["status"] = "cancelled"
-                                t["pid"] = None
-                                t["pgid"] = None
-                                t["pid_starttime"] = None
-                                t["boot_id"] = None
-                                t["proc_token"] = None
-                    self.save_state()
-                    self.log("Campaign cancelled cleanly.")
-                    return 130
-
-                if ok and stage_name == "03_qc" and self._qc_gate_blocks():
-                    return 3
-
-                if not ok:
-                    with self.lock:
-                        self.state["status"] = "failed"
-                        self.state["orchestrator_pid"] = None
-                        self.state["orchestrator_pid_starttime"] = None
-                    self.save_state()
-                    self.log(f"Stage {stage_name} failed; stopping campaign. Inspect logs and run `lab-orchestrator resume {self.state['job_id']}` after fixing.")
-                    return 1
+            # Stage 4: Final Presentation
+            ok, ran_any, exit_code = self._run_single_stage("04_final", upstream_changed)
+            if exit_code is not None:
+                return exit_code
 
             with self.lock:
                 self.state["status"] = "done"
@@ -2263,21 +2606,418 @@ def spawn_tmux_runner(run_dir: Path, job_id: str, resume: bool = False) -> str:
     return session_name
 
 
-def cmd_submit(args: argparse.Namespace) -> int:
-    if not shutil.which("tmux"):
-        raise RuntimeError(
-            "`tmux` is not installed or not on PATH. Install tmux (e.g. `sudo apt install tmux` or `brew install tmux`) before running detached campaigns."
-        )
-    spec_path = Path(args.spec).expanduser().resolve()
-    if not spec_path.exists():
-        print(f"ERROR: spec file not found: {spec_path}", file=sys.stderr)
-        return 1
+def _check_pip_package(pkg_spec: str) -> bool:
+    name = re.split(r"[<>=!~;\[\s]", pkg_spec.strip(), maxsplit=1)[0].strip()
+    if not name:
+        return True
+    try:
+        importlib.metadata.distribution(name)
+        return True
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    except Exception:
+        pass
+    mod_name = name.replace("-", "_")
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except Exception:
+        return False
 
+
+def _get_conda_installed_names() -> Optional[set[str]]:
+    exe = shutil.which("mamba") or shutil.which("conda")
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run([exe, "list", "--json"], capture_output=True, text=True, timeout=20)
+        if proc.returncode == 0 and proc.stdout.strip():
+            items = json.loads(proc.stdout)
+            if isinstance(items, list):
+                return {str(it.get("name", "")).lower() for it in items if isinstance(it, dict)}
+    except Exception:
+        pass
+    return None
+
+
+def _build_tool_install_cmd(tool: str) -> Tuple[Optional[List[str]], Optional[str]]:
+    """Return (auto_cmd, manual_hint) for installing a missing CLI tool safely."""
+    if sys.platform == "darwin":
+        brew = shutil.which("brew")
+        if brew:
+            return [brew, "install", tool], None
+        return None, f"brew install {tool}"
+
+    # Prefer mamba/conda for bioinformatics/CLI tools other than tmux
+    if tool != "tmux":
+        conda_exe = shutil.which("mamba") or shutil.which("conda")
+        if conda_exe:
+            return [conda_exe, "install", "-y", "-c", "conda-forge", "-c", "bioconda", tool], None
+
+    apt = shutil.which("apt-get")
+    if apt:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return [apt, "install", "-y", tool], None
+        sudo = shutil.which("sudo")
+        if sudo:
+            try:
+                chk = subprocess.run([sudo, "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                if chk.returncode == 0:
+                    return [sudo, "-n", apt, "install", "-y", tool], None
+            except Exception:
+                pass
+        return None, f"sudo apt-get install -y {tool}"
+
+    return None, f"Install '{tool}' and ensure it is on PATH"
+
+
+def run_preflight(
+    spec: Optional[Dict[str, Any]] = None,
+    require_tmux: bool = False,
+    install_missing: bool = False,
+    assume_yes: bool = False,
+    check_agy_auth: bool = False,
+) -> Dict[str, Any]:
+    """Run pre-flight environment and campaign checks, optionally installing missing dependencies."""
+    checks: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    missing_installable: List[Dict[str, str]] = []
+    installed: List[Dict[str, Any]] = []
+    manual_actions: List[str] = []
+
+    def _add(name: str, status: str, detail: str, blocking: bool = False) -> None:
+        checks.append({"name": name, "status": status, "detail": detail, "blocking": blocking})
+        if status == "warn":
+            warnings.append(f"{name}: {detail}")
+
+    # 1. Python version >= 3.10
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    if sys.version_info >= (3, 10):
+        _add("python_version", "ok", py_ver)
+    else:
+        _add("python_version", "fail", f"{py_ver} (requires >=3.10)", blocking=True)
+
+    # 2. ORCHESTRATOR_HOME writability
+    try:
+        ORCHESTRATOR_HOME.mkdir(parents=True, exist_ok=True)
+        probe = ORCHESTRATOR_HOME / f".doctor_probe_{uuid.uuid4().hex[:6]}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        _add("orch_home", "ok", str(ORCHESTRATOR_HOME))
+    except Exception as exc:
+        _add("orch_home", "fail", f"{ORCHESTRATOR_HOME} not writable ({exc})", blocking=True)
+
+    # 3. Free disk space
+    try:
+        disk_target = Path(spec["project_dir"]) if spec and Path(spec["project_dir"]).exists() else ORCHESTRATOR_HOME
+        usage = shutil.disk_usage(str(disk_target))
+        free_gib = usage.free / (1024 ** 3)
+        if usage.free < 100 * 1024 * 1024:
+            _add("disk_space", "fail", f"{free_gib:.2f} GiB free at {disk_target} (< 0.10 GiB)", blocking=True)
+        elif free_gib < 1.0:
+            _add("disk_space", "warn", f"{free_gib:.2f} GiB free at {disk_target} (< 1.0 GiB)")
+        else:
+            _add("disk_space", "ok", f"{free_gib:.1f} GiB free at {disk_target}")
+    except Exception as exc:
+        _add("disk_space", "warn", f"unavailable ({exc})")
+
+    # 4. tmux availability
+    tmux_bin = shutil.which("tmux")
+    if tmux_bin:
+        _add("tmux", "ok", tmux_bin)
+    elif require_tmux:
+        _add("tmux", "fail", "tmux not found on PATH (required for detached `submit`; use `run` for foreground mode)", blocking=True)
+        missing_installable.append({"kind": "tool", "name": "tmux"})
+    else:
+        _add("tmux", "warn", "tmux not found on PATH (foreground `run` works; detached `submit` requires tmux)")
+
+    # 5. GPU telemetry (informational)
+    nvsmi = shutil.which("nvidia-smi")
+    if not nvsmi:
+        _add("gpu", "info", "nvidia-smi not found (CPU-only mode)")
+    else:
+        try:
+            gproc = subprocess.run(
+                [nvsmi, "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if gproc.returncode == 0 and gproc.stdout.strip():
+                gpus = [ln.strip() for ln in gproc.stdout.strip().splitlines()]
+                _add("gpu", "ok", f"{len(gpus)} GPU(s): {gpus[0]}")
+            else:
+                err = (gproc.stderr or gproc.stdout or "").strip().splitlines()
+                _add("gpu", "warn", f"nvidia-smi failed ({err[0] if err else f'exit {gproc.returncode}'})")
+        except Exception as exc:
+            _add("gpu", "warn", f"nvidia-smi check error ({exc})")
+
+    # Inspect backends used in spec (if provided)
+    all_tasks: List[Tuple[str, Dict[str, Any]]] = []
+    if spec:
+        for st_name in STAGES_ORDER:
+            for t in spec["stages"].get(st_name, []):
+                all_tasks.append((st_name, t))
+    uses_agy = any(t["backend"] == "agy" for _, t in all_tasks)
+    uses_claude = any(t["backend"] == "claude_cli" for _, t in all_tasks)
+
+    # 6. agy CLI (+ login status in doctor)
+    agy_bin = resolve_binary("agy", [str(Path.home() / ".local" / "bin" / "agy")])
+    if agy_bin:
+        _add("agy_cli", "ok", agy_bin)
+        if check_agy_auth:
+            try:
+                ap = subprocess.run([agy_bin, "login", "--status"], capture_output=True, text=True, timeout=10)
+                msg = (ap.stdout or ap.stderr or "").strip().splitlines()
+                summary_line = msg[0] if msg else f"exit {ap.returncode}"
+                if ap.returncode == 0:
+                    _add("agy_auth", "ok", summary_line)
+                else:
+                    _add("agy_auth", "warn", f"not signed in ({summary_line}); run `agy login`")
+            except Exception as exc:
+                _add("agy_auth", "warn", f"could not check login status ({exc})")
+    elif uses_agy:
+        _add("agy_cli", "fail", "`agy` not found in PATH or ~/.local/bin/agy (required by campaign)", blocking=True)
+        manual_actions.append("Install Antigravity CLI (`agy`) and run `agy login`.")
+    else:
+        _add("agy_cli", "info", "not found (optional unless a task uses backend 'agy')")
+
+    # 7. claude CLI
+    claude_bin = resolve_binary("claude", [str(Path.home() / ".local" / "bin" / "claude")])
+    if claude_bin:
+        _add("claude_cli", "ok", claude_bin)
+    elif uses_claude:
+        _add("claude_cli", "fail", "`claude` CLI not found in PATH or ~/.local/bin/claude (required by campaign)", blocking=True)
+        manual_actions.append("Install Claude Code CLI (`claude`) and sign in.")
+    else:
+        _add("claude_cli", "info", "not found (optional unless a task uses backend 'claude_cli')")
+
+    # 8. Spec-specific checks
+    if spec is not None:
+        proj_vars = {"project_dir": spec["project_dir"]}
+        # 8a. raw_data_paths
+        missing_raw: List[str] = []
+        for rp in spec.get("raw_data_paths", []):
+            rp_sub = safe_substitute(str(rp), proj_vars)
+            if "{" in rp_sub:
+                continue
+            if not Path(rp_sub).expanduser().exists():
+                missing_raw.append(rp_sub)
+        if missing_raw:
+            _add("raw_data_paths", "fail", f"missing path(s): {missing_raw}", blocking=True)
+        elif spec.get("raw_data_paths"):
+            _add("raw_data_paths", "ok", f"{len(spec['raw_data_paths'])} path(s) verified")
+
+        # 8b. Model routing check (strict Gemini-on-agy policy)
+        routing_errors: List[str] = []
+        for st_name, t in all_tasks:
+            if t["backend"] == "agy":
+                try:
+                    resolve_agy_model(st_name, t, spec)
+                except ValueError as exc:
+                    routing_errors.append(str(exc))
+        if routing_errors:
+            _add("model_routing", "fail", "; ".join(routing_errors), blocking=True)
+        elif uses_agy:
+            _add("model_routing", "ok", "all agy tasks satisfy Gemini routing policy")
+
+        # 8c. Static cross-model QC check
+        if spec.get("enforce_cross_model_qc", True):
+            sci_tasks = spec["stages"].get("02_scientists", [])
+            qc_tasks = spec["stages"].get("03_qc", [])
+            if sci_tasks and qc_tasks:
+                qc_fams = {_infer_model_family("03_qc", qt, spec) for qt in qc_tasks}
+                same_fam_conflicts: List[str] = []
+                for st_task in sci_tasks:
+                    af = _infer_model_family("02_scientists", st_task, spec)
+                    if af in ("gemini", "claude") and qc_fams == {af}:
+                        same_fam_conflicts.append(f"{st_task['task_id']} ({af})")
+                if same_fam_conflicts:
+                    _add(
+                        "cross_model_qc",
+                        "fail",
+                        f"Stage 3 auditor(s) share the exact same model family as Stage 2 task(s): {', '.join(same_fam_conflicts)}",
+                        blocking=True,
+                    )
+                else:
+                    _add("cross_model_qc", "ok", "independent Stage 3 auditor family configured")
+
+        # 8d. Required tools + list-form shell command[0]
+        tools_to_check: List[str] = list(spec.get("required_tools", []))
+        for _, t in all_tasks:
+            if t["backend"] == "shell" and isinstance(t.get("command"), list) and t["command"]:
+                cmd0 = safe_substitute(str(t["command"][0]), proj_vars)
+                if "{" not in cmd0 and cmd0 not in tools_to_check:
+                    tools_to_check.append(cmd0)
+
+        for tool in tools_to_check:
+            p_tool = Path(tool).expanduser()
+            found = (p_tool.exists() and p_tool.is_file()) or (shutil.which(tool) is not None)
+            if found:
+                _add(f"tool:{tool}", "ok", shutil.which(tool) or str(p_tool))
+            else:
+                _add(f"tool:{tool}", "fail", f"required executable '{tool}' not found on PATH", blocking=True)
+                if os.sep not in tool and "/" not in tool:
+                    missing_installable.append({"kind": "tool", "name": tool})
+
+        # 8e. pip_packages
+        for pkg in spec.get("pip_packages", []):
+            if _check_pip_package(pkg):
+                _add(f"pip:{pkg}", "ok", "installed")
+            else:
+                _add(f"pip:{pkg}", "fail", f"Python package '{pkg}' not installed", blocking=True)
+                missing_installable.append({"kind": "pip", "name": pkg})
+
+        # 8f. conda_packages
+        conda_pkgs = spec.get("conda_packages", [])
+        if conda_pkgs:
+            conda_set = _get_conda_installed_names()
+            for pkg in conda_pkgs:
+                pkg_name = re.split(r"[<>=!~\s]", pkg, maxsplit=1)[0].strip().lower()
+                ok_pkg = (conda_set is not None and pkg_name in conda_set) or _check_pip_package(pkg_name)
+                if ok_pkg:
+                    _add(f"conda:{pkg}", "ok", "installed")
+                else:
+                    _add(f"conda:{pkg}", "fail", f"conda package '{pkg}' not installed", blocking=True)
+                    missing_installable.append({"kind": "conda", "name": pkg})
+
+    # Optional safe auto-installation
+    if install_missing and missing_installable:
+        plan_cmds: List[Tuple[str, List[str], List[Dict[str, str]]]] = []
+        pip_items = [m for m in missing_installable if m["kind"] == "pip"]
+        conda_items = [m for m in missing_installable if m["kind"] == "conda"]
+        tool_items = [m for m in missing_installable if m["kind"] == "tool"]
+
+        if pip_items:
+            plan_cmds.append((
+                "pip",
+                [sys.executable, "-m", "pip", "install", *[m["name"] for m in pip_items]],
+                pip_items,
+            ))
+        if conda_items:
+            conda_exe = shutil.which("mamba") or shutil.which("conda")
+            if conda_exe:
+                plan_cmds.append((
+                    "conda",
+                    [conda_exe, "install", "-y", *[m["name"] for m in conda_items]],
+                    conda_items,
+                ))
+            else:
+                manual_actions.append(
+                    f"Install conda/mamba and run: conda install -y {' '.join(m['name'] for m in conda_items)}"
+                )
+        for m in tool_items:
+            auto_cmd, manual_hint = _build_tool_install_cmd(m["name"])
+            if auto_cmd:
+                plan_cmds.append(("tool", auto_cmd, [m]))
+            elif manual_hint:
+                manual_actions.append(manual_hint)
+
+        if plan_cmds:
+            approved = assume_yes
+            if not approved:
+                if sys.stdin.isatty():
+                    print("Planned dependency installations:")
+                    for _, cmd_list, _ in plan_cmds:
+                        print(f"  $ {' '.join(shlex.quote(c) for c in cmd_list)}")
+                    try:
+                        ans = input("Proceed with installation? [y/N]: ").strip().lower()
+                    except EOFError:
+                        ans = ""
+                    approved = ans in ("y", "yes")
+                else:
+                    manual_actions.append(
+                        "Non-interactive shell: re-run with `--install-missing --yes` to install missing dependencies."
+                    )
+
+            if approved:
+                for kind, cmd_list, items in plan_cmds:
+                    res = subprocess.run(cmd_list, capture_output=True, text=True)
+                    installed.append({
+                        "kind": kind,
+                        "items": [it["name"] for it in items],
+                        "command": cmd_list,
+                        "returncode": res.returncode,
+                    })
+                    if res.returncode != 0:
+                        err_tail = (res.stderr or res.stdout or "").strip().splitlines()[-3:]
+                        manual_actions.append(
+                            f"Install failed ({' '.join(cmd_list)}): {' | '.join(err_tail)}"
+                        )
+                # Re-verify after installation
+                recheck = run_preflight(
+                    spec=spec,
+                    require_tmux=require_tmux,
+                    install_missing=False,
+                    assume_yes=False,
+                    check_agy_auth=check_agy_auth,
+                )
+                recheck["installed"] = installed
+                recheck["manual_actions"] = list(dict.fromkeys(manual_actions + recheck["manual_actions"]))
+                return recheck
+
+    ok = not any(c["blocking"] for c in checks)
+    return {
+        "ok": ok,
+        "checks": checks,
+        "warnings": warnings,
+        "missing_installable": missing_installable,
+        "installed": installed,
+        "manual_actions": list(dict.fromkeys(manual_actions)),
+    }
+
+
+def _print_preflight_report(report: Dict[str, Any], stream: Any = None) -> None:
+    out = stream or sys.stdout
+    print(f"Preflight status: {'OK' if report['ok'] else 'FAILED'}", file=out)
+    print("-" * 88, file=out)
+    print(f"{'CHECK':<26} {'STATUS':<8} {'DETAIL'}", file=out)
+    print("-" * 88, file=out)
+    for c in report["checks"]:
+        print(f"{c['name']:<26} {c['status'].upper():<8} {c['detail']}", file=out)
+    print("-" * 88, file=out)
+    if report.get("installed"):
+        print("Auto-install actions:", file=out)
+        for inst in report["installed"]:
+            print(f"  - [{inst['kind']}] rc={inst['returncode']} {' '.join(inst['command'])}", file=out)
+    if report.get("manual_actions"):
+        print("Manual actions required:", file=out)
+        for act in report["manual_actions"]:
+            print(f"  - {act}", file=out)
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    spec: Optional[Dict[str, Any]] = None
+    if args.spec:
+        spec_path = Path(args.spec).expanduser().resolve()
+        if not spec_path.exists():
+            print(f"ERROR: spec file not found: {spec_path}", file=sys.stderr)
+            return 1
+        spec = normalize_spec(read_json(spec_path))
+
+    report = run_preflight(
+        spec=spec,
+        require_tmux=False,
+        install_missing=args.install_missing,
+        assume_yes=args.yes,
+        check_agy_auth=True,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        _print_preflight_report(report)
+    return 0 if report["ok"] else 1
+
+
+def _prepare_campaign(
+    spec_path: Path, custom_job_id: Optional[str], tmux_session: Optional[str]
+) -> Tuple[Dict[str, Any], str, Path, str]:
+    if not spec_path.exists():
+        raise FileNotFoundError(f"spec file not found: {spec_path}")
     raw_spec = read_json(spec_path)
     spec = normalize_spec(raw_spec)
 
-    if args.job_id:
-        job_id = re.sub(r"[^A-Za-z0-9_-]", "_", args.job_id)
+    if custom_job_id:
+        job_id = re.sub(r"[^A-Za-z0-9_-]", "_", custom_job_id)
     else:
         slug = re.sub(r"[^A-Za-z0-9]+", "_", spec["campaign_name"]).strip("_").lower()[:24] or "job"
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -2286,18 +3026,42 @@ def cmd_submit(args: argparse.Namespace) -> int:
     project_dir = Path(spec["project_dir"])
     run_dir = project_dir / "_orchestration" / job_id
     if run_dir.exists():
-        print(f"ERROR: run directory already exists: {run_dir}", file=sys.stderr)
-        return 1
+        raise FileExistsError(f"run directory already exists: {run_dir}")
 
+    session = tmux_session if tmux_session is not None else f"lab_{job_id}"
+    return spec, job_id, run_dir, session
+
+
+def _init_campaign_files(spec: Dict[str, Any], job_id: str, run_dir: Path, tmux_session: str) -> None:
     for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
         (run_dir / sub).mkdir(parents=True, exist_ok=True)
-
-    tmux_session = f"lab_{job_id}"
     atomic_write_json(run_dir / "spec.json", spec)
     init_state = make_initial_state(spec, job_id, run_dir, tmux_session)
     atomic_write_json(run_dir / "state.json", init_state)
-    register_job(job_id, project_dir, run_dir, tmux_session, spec["campaign_name"])
+    register_job(job_id, Path(spec["project_dir"]), run_dir, tmux_session, spec["campaign_name"])
 
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    spec_path = Path(args.spec).expanduser().resolve()
+    spec, job_id, run_dir, tmux_session = _prepare_campaign(spec_path, args.job_id, tmux_session=None)
+
+    if not getattr(args, "skip_preflight", False):
+        report = run_preflight(
+            spec=spec,
+            require_tmux=True,
+            install_missing=getattr(args, "install_missing", False),
+            assume_yes=getattr(args, "yes", False),
+            check_agy_auth=False,
+        )
+        if not report["ok"]:
+            _print_preflight_report(report, stream=sys.stderr)
+            return 1
+    elif not shutil.which("tmux"):
+        raise RuntimeError(
+            "`tmux` is not installed or not on PATH. Install tmux (e.g. `sudo apt install tmux` or `brew install tmux`) before running detached campaigns."
+        )
+
+    _init_campaign_files(spec, job_id, run_dir, tmux_session)
     spawn_tmux_runner(run_dir, job_id, resume=False)
 
     print(f"Submitted campaign: {spec['campaign_name']}")
@@ -2309,10 +3073,34 @@ def cmd_submit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    spec_path = Path(args.spec).expanduser().resolve()
+    spec, job_id, run_dir, session = _prepare_campaign(spec_path, args.job_id, tmux_session="foreground")
+
+    if not getattr(args, "skip_preflight", False):
+        report = run_preflight(
+            spec=spec,
+            require_tmux=False,
+            install_missing=getattr(args, "install_missing", False),
+            assume_yes=getattr(args, "yes", False),
+            check_agy_auth=False,
+        )
+        if not report["ok"]:
+            _print_preflight_report(report, stream=sys.stderr)
+            return 1
+
+    _init_campaign_files(spec, job_id, run_dir, session)
+    print(f"Running campaign in foreground: {spec['campaign_name']} (job_id={job_id})")
+    print(f"  run_dir: {run_dir}")
+    runner = CampaignRunner(run_dir, resume=False)
+    return runner.run()
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     run_dir = locate_run_dir(args.job_id, args.project_dir)
     state = read_json(run_dir / "state.json")
-    tmux_alive = tmux_session_exists(state["tmux_session"])
+    is_fg = state.get("tmux_session") == "foreground"
+    tmux_alive = False if is_fg else tmux_session_exists(state["tmux_session"])
     orch_pid = state.get("orchestrator_pid")
     orch_alive = is_pid_alive(orch_pid)
     telemetry = get_system_telemetry()
@@ -2341,9 +3129,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
 
     done_cnt = sum(1 for t in tasks if t["status"] == "done")
-    print(f"Campaign: {state['campaign_name']}  |  Job ID: {state['job_id']}")
+    iter_num = state.get("iteration", 1)
+    print(f"Campaign: {state['campaign_name']}  |  Job ID: {state['job_id']}  |  Round: {iter_num}")
     print(f"Status:   {state['status']}  |  Stage: {state.get('current_stage') or '-'}  |  Progress: {done_cnt}/{len(tasks)} tasks done")
-    print(f"Session:  tmux={state['tmux_session']} ({'ALIVE' if tmux_alive else 'STOPPED'})  |  PID={orch_pid or '-'} ({'ALIVE' if orch_alive else 'DEAD'})  |  Heartbeat age: {human_age(state.get('heartbeat_at'))}")
+    if is_fg:
+        print(f"Session:  mode=foreground  |  PID={orch_pid or '-'} ({'ALIVE' if orch_alive else 'DEAD'})  |  Heartbeat age: {human_age(state.get('heartbeat_at'))}")
+    else:
+        print(f"Session:  tmux={state['tmux_session']} ({'ALIVE' if tmux_alive else 'STOPPED'})  |  PID={orch_pid or '-'} ({'ALIVE' if orch_alive else 'DEAD'})  |  Heartbeat age: {human_age(state.get('heartbeat_at'))}")
     print(f"System:   CPU load: {telemetry['cpu_loadavg']}  |  RAM: {telemetry['ram']}")
     print(f"GPU:      {telemetry['gpu']}")
     if state.get("status") == "qc_blocked":
@@ -2375,6 +3167,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     run_dir = locate_run_dir(args.job_id, args.project_dir)
     state = read_json(run_dir / "state.json")
     session_name = state["tmux_session"]
+    use_foreground = bool(getattr(args, "foreground", False)) or (session_name == "foreground")
     if getattr(args, "accept_qc", None) is not None:
         if not args.accept_qc.strip() or state.get("status") != "qc_blocked":
             print(
@@ -2387,7 +3180,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             "accepted_at": utc_now_iso(),
             "accepted": state.get("qc_summary", {}).get("blocking", []),
         }
-    if tmux_session_exists(session_name):
+    if session_name != "foreground" and tmux_session_exists(session_name):
         if not args.force:
             print(f"Campaign '{args.job_id}' is already running in tmux session '{session_name}'. Use `status` or pass --force.", file=sys.stderr)
             return 1
@@ -2431,9 +3224,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
         expected_boot_id=state.get("orchestrator_boot_id"),
     )
 
-    # Reset interrupted/failed/cancelled tasks back to pending while keeping verified 'done' tasks intact
+    # Reset interrupted/failed/cancelled/quota_paused tasks back to pending while keeping verified 'done' tasks intact
     for t in state["tasks"].values():
-        if t["status"] in ("running", "waiting_retry", "awaiting_external", "failed", "cancelled"):
+        if t["status"] in ("running", "waiting_retry", "awaiting_external", "failed", "cancelled", "quota_paused"):
             t["status"] = "pending"
             t["pid"] = None
             t["pgid"] = None
@@ -2441,11 +3234,18 @@ def cmd_resume(args: argparse.Namespace) -> int:
             t["boot_id"] = None
             t["proc_token"] = None
             t["last_error"] = None
+    if use_foreground:
+        state["tmux_session"] = "foreground"
     state["status"] = "pending"
     state["orchestrator_pid"] = None
     state["orchestrator_pid_starttime"] = None
     state["updated_at"] = utc_now_iso()
     atomic_write_json(run_dir / "state.json", state)
+
+    if use_foreground:
+        print(f"Resuming campaign '{args.job_id}' in foreground mode.")
+        runner = CampaignRunner(run_dir, resume=True)
+        return runner.run()
 
     spawn_tmux_runner(run_dir, args.job_id, resume=True)
     print(f"Resumed campaign '{args.job_id}' in detached tmux session '{session_name}'.")
@@ -2517,7 +3317,8 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     run_dir = locate_run_dir(args.job_id, args.project_dir)
     state = read_json(run_dir / "state.json")
     session_name = state["tmux_session"]
-    tmux_alive = tmux_session_exists(session_name)
+    is_fg = session_name == "foreground"
+    tmux_alive = False if is_fg else tmux_session_exists(session_name)
 
     if state.get("status") == "done" and not tmux_alive:
         print(f"Campaign '{args.job_id}' is already done; nothing to cancel.", file=sys.stderr)
@@ -2557,7 +3358,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             )
         _terminate_verified_pgid(orch_pid, orch_start, expected_boot_id=orch_boot)
 
-        if tmux_session_exists(session_name):
+        if not is_fg and tmux_session_exists(session_name):
             subprocess.run(
                 ["tmux", "kill-session", "-t", _tmux_target(session_name)],
                 stdout=subprocess.DEVNULL,
@@ -2618,10 +3419,15 @@ def cmd_list(_args: argparse.Namespace) -> int:
             st = read_json(st_path)
             status = st.get("status", "?")
             stage = st.get("current_stage") or "-"
+            orch_pid = st.get("orchestrator_pid")
         else:
             status = "missing"
             stage = "-"
-        alive = "ALIVE" if tmux_session_exists(meta["tmux_session"]) else "stopped"
+            orch_pid = None
+        if meta["tmux_session"] == "foreground":
+            alive = "FG-RUN" if is_pid_alive(orch_pid) else "fg"
+        else:
+            alive = "ALIVE" if tmux_session_exists(meta["tmux_session"]) else "stopped"
         print(f"{job_id:<38} {status:<12} {alive:<8} {stage:<14} {meta['project_dir']}")
     return 0
 
@@ -2639,13 +3445,31 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(
         dest="subcommand",
         required=True,
-        metavar="{submit,status,resume,collect,cancel,list}",
+        metavar="{submit,run,doctor,status,resume,collect,cancel,list}",
     )
 
     p_sub = sub.add_parser("submit", help="Submit a new campaign spec in a detached tmux session.")
     p_sub.add_argument("spec", help="Path to campaign spec.json")
     p_sub.add_argument("--job-id", help="Optional custom job ID")
+    p_sub.add_argument("--install-missing", action="store_true", help="Install missing spec dependencies before starting")
+    p_sub.add_argument("--yes", action="store_true", help="Approve auto-installation without interactive prompt")
+    p_sub.add_argument("--skip-preflight", action="store_true", help="Skip preflight dependency checks")
     p_sub.set_defaults(func=cmd_submit)
+
+    p_fg = sub.add_parser("run", help="Run a new campaign spec in the foreground without requiring tmux.")
+    p_fg.add_argument("spec", help="Path to campaign spec.json")
+    p_fg.add_argument("--job-id", help="Optional custom job ID")
+    p_fg.add_argument("--install-missing", action="store_true", help="Install missing spec dependencies before starting")
+    p_fg.add_argument("--yes", action="store_true", help="Approve auto-installation without interactive prompt")
+    p_fg.add_argument("--skip-preflight", action="store_true", help="Skip preflight dependency checks")
+    p_fg.set_defaults(func=cmd_run)
+
+    p_doc = sub.add_parser("doctor", help="Run pre-flight environment and optional campaign dependency checks.")
+    p_doc.add_argument("--spec", help="Optional campaign spec.json to validate dependencies and routing")
+    p_doc.add_argument("--install-missing", action="store_true", help="Install missing tools, pip packages, or conda packages")
+    p_doc.add_argument("--yes", action="store_true", help="Approve auto-installation without interactive prompt")
+    p_doc.add_argument("--json", action="store_true", help="Print diagnostics as JSON")
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_st = sub.add_parser("status", help="Instant (<1s) status report for a campaign.")
     p_st.add_argument("job_id", help="Campaign job_id")
@@ -2654,7 +3478,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help="Print status as JSON")
     p_st.set_defaults(func=cmd_status)
 
-    p_res = sub.add_parser("resume", help="Resume a stopped/failed campaign from its last verified checkpoint.")
+    p_res = sub.add_parser("resume", help="Resume a stopped/failed/quota_paused campaign from its last verified checkpoint.")
     p_res.add_argument("job_id", help="Campaign job_id")
     p_res.add_argument("--project-dir", help="Optional project directory override")
     p_res.add_argument(
@@ -2662,6 +3486,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REASON",
         help="Continue past a QC stop; the reason and unresolved claims are recorded. For a person to decide, not a model.",
     )
+    p_res.add_argument("--foreground", action="store_true", help="Resume in the foreground without tmux")
     p_res.add_argument("--force", action="store_true", help="Kill existing tmux session if running and restart")
     p_res.set_defaults(func=cmd_resume)
 
