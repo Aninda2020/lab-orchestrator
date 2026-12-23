@@ -1,0 +1,2701 @@
+#!/usr/bin/env python3
+"""
+Production-grade, zero-timeout, multi-week 4-tier scientific multi-agent orchestrator.
+
+Designed for detached execution on Linux workstations inside
+named tmux sessions (`lab_<job_id>`), with atomic checkpointing, unlimited exponential-
+backoff retries for transient LLM quota/network errors, seamless checkpoint resume,
+and clean cross-model collaboration between Antigravity/Gemini (`agy`), Claude (`claude_cli`),
+native long-running compute (`shell`), and companion desktop apps (`external_handoff`).
+
+Python standard library only (Python 3.10+). Zero external dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import hashlib
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl  # type: ignore[attr-defined]
+except ImportError:
+    fcntl = None  # Windows
+
+
+ORCHESTRATOR_HOME = Path(
+    os.environ.get("LAB_ORCH_HOME", str(Path.home() / ".lab-orchestrator"))
+).expanduser()
+JOBS_INDEX_PATH = ORCHESTRATOR_HOME / "jobs_index.json"
+
+STAGES_ORDER = ("01_plan", "02_scientists", "03_qc", "04_final")
+
+DEFAULT_AGY_MODELS = {
+    "01_plan": "gemini-4-neon-high",
+    "02_scientists": "gemini-4-neon-high",
+    "03_qc": "gemini-4-neon-xhigh",
+    "04_final": "gemini-4-neon-high",
+}
+
+
+def resolve_agy_model(stage: str, task: Dict[str, Any], spec: Dict[str, Any]) -> str:
+    """Resolve default Gemini model for an `agy` task and block `claude-*` unless explicitly allowed."""
+    model = str(task.get("model") or DEFAULT_AGY_MODELS.get(stage, "gemini-4-neon-high")).strip()
+    allow_partner = bool(
+        task.get("allow_non_gemini_on_agy")
+        or spec.get("allow_non_gemini_on_agy")
+        or os.environ.get("LAB_ORCH_ALLOW_PARTNER_MODELS") == "1"
+    )
+    if not allow_partner and model.lower().startswith("claude"):
+        raise ValueError(
+            f"Refusing Claude model '{model}' on backend 'agy' (task '{task.get('task_id')}'). "
+            "Keep Gemini models on 'agy' and route Claude tasks via 'external_handoff' (Claude Science) "
+            "or 'claude_cli' (or set allow_non_gemini_on_agy=true to override)."
+        )
+    return model
+
+
+def _unwrap_qc_json(data: Any) -> Any:
+    """Extract QC JSON payload from direct dict or agy/claude wrapper (`response` or `result`).
+
+    If a wrapper response contains multiple distinct QC JSON blocks (for example a draft pass
+    block followed by a final fail block), return an ambiguous sentinel so Stage 3 QC blocks.
+    """
+    if not isinstance(data, dict):
+        return data
+    if isinstance(data.get("claims"), list):
+        return data
+
+    def _is_qc_dict(obj: Any) -> bool:
+        return isinstance(obj, dict) and (
+            isinstance(obj.get("claims"), list) or "overall_status" in obj
+        )
+
+    for key in ("response", "result"):
+        raw = data.get(key)
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if len(re.findall(r'"overall_status"\s*:', text, flags=re.IGNORECASE)) > 1:
+            return {
+                "overall_status": "ambiguous",
+                "claims": [],
+                "error": "Multiple overall_status blocks detected in response.",
+            }
+        # 1. Direct JSON object with no surrounding prose
+        try:
+            direct = json.loads(text)
+            if isinstance(direct, dict):
+                return direct
+        except Exception:
+            pass
+
+        # 2. Scan all fenced JSON blocks
+        found_qc: List[Dict[str, Any]] = []
+        seen_serialized: set[str] = set()
+        for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE):
+            try:
+                inner = json.loads(m.group(1).strip())
+                if _is_qc_dict(inner):
+                    sig = json.dumps(inner, sort_keys=True)
+                    if sig not in seen_serialized:
+                        seen_serialized.add(sig)
+                        found_qc.append(inner)
+            except Exception:
+                pass
+
+        if len(found_qc) > 1:
+            return {
+                "overall_status": "ambiguous",
+                "claims": [],
+                "error": f"Multiple ({len(found_qc)}) distinct QC JSON blocks found in response.",
+            }
+        if len(found_qc) == 1:
+            return found_qc[0]
+
+        # 3. Fallback: scan top-level JSON objects embedded in prose
+        decoder = json.JSONDecoder()
+        pos = 0
+        while pos < len(text):
+            brace_idx = text.find("{", pos)
+            if brace_idx == -1:
+                break
+            try:
+                inner, end_pos = decoder.raw_decode(text, brace_idx)
+                pos = max(end_pos, brace_idx + 1)
+                if _is_qc_dict(inner):
+                    sig = json.dumps(inner, sort_keys=True)
+                    if sig not in seen_serialized:
+                        seen_serialized.add(sig)
+                        found_qc.append(inner)
+            except Exception:
+                pos = brace_idx + 1
+
+        if len(found_qc) > 1:
+            return {
+                "overall_status": "ambiguous",
+                "claims": [],
+                "error": f"Multiple ({len(found_qc)}) distinct QC JSON blocks found in response.",
+            }
+        if len(found_qc) == 1:
+            return found_qc[0]
+    return data
+
+DEFAULT_BACKOFF_SCHEDULE = [30, 60, 300, 900, 1800]  # 30s -> 1m -> 5m -> 15m -> 30m cap
+HEARTBEAT_INTERVAL_SEC = 15
+DEFAULT_EXTERNAL_POLL_SEC = 30
+
+# Patterns indicating transient API/network/quota failures eligible for unlimited retry
+TRANSIENT_ERROR_PATTERNS = [
+    r"\b429\b",
+    r'"code"\s*:\s*(?:429|50[0234]|529)\b',
+    r"rate[\s_-]*limit",
+    r"too many requests",
+    r"(?:api|usage|token|request|billing|current|individual)[\s_-]*quota",
+    r"(?<!disk\s)(?<!filesystem\s)(?<!storage\s)\bquota[\s_-]*(?:exceeded|reached|limit|exhausted)",
+    r"exceeded\s+your\s+(?:current\s+)?quota",
+    r"resource[\s_-]*exhausted",
+    r"(?:^|[\n\r])\s*(?:529\s+)?overloaded\s*[.!]?\s*(?:$|[\n\r])",
+    r"(?:server|model|api|service|system|backend)[\s_-]+(?:is\s+)?overloaded|overloaded_error",
+    r"\b529\s+overloaded\b",
+    r"(?:http(?:/[0-9.]+)?|api\s+error|error\s+code|status(?:\s+code)?|response)[\s:=_-]*529\b",
+    r"no\s+capacity\s+available|(?:server|model|api|service)[\s_-]*(?:is\s+)?at\s+capacity",
+    r"\b50[0234]\s+(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|unavailable|gateway\s+timeout)\b",
+    r"(?:http(?:/[0-9.]+)?|api\s+error|error\s+code|status(?:\s+code)?|response)[\s:=_-]*50[0234]\b",
+    r"\berror[\s:=_-]+50[0234]\s*(?:$|[.!?\n]|internal|bad|service|unavailable|gateway)",
+    r"service unavailable",
+    r"bad gateway",
+    r"gateway timeout",
+    r"temporarily unavailable",
+    r"connection reset",
+    r"connection refused",
+    r"connection timed out",
+    r"read timed out",
+    r"request timed out",
+    r"operation timed out",
+    r"context deadline exceeded",
+    r"network is unreachable",
+    r"temporary failure in name resolution",
+    r"econnreset",
+    r"etimedout",
+    r"try again",
+]
+
+# Patterns indicating non-retryable local setup/auth errors (surface immediately)
+FATAL_ERROR_PATTERNS = [
+    r"not signed in",
+    r"please run ['\"]?agy login",
+    r"authentication required",
+    r"invalid api key",
+    r"unknown flag",
+    r"flag provided but not defined",
+    r"no such file or directory.*(agy|claude)",
+]
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(ts: Optional[str]) -> Optional[dt.datetime]:
+    if not ts:
+        return None
+    try:
+        return dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except Exception:
+        return None
+
+
+def human_age(ts: Optional[str]) -> str:
+    parsed = parse_iso(ts)
+    if not parsed:
+        return "-"
+    delta = max(0, int((dt.datetime.now(dt.timezone.utc) - parsed).total_seconds()))
+    if delta < 60:
+        return f"{delta}s"
+    if delta < 3600:
+        return f"{delta // 60}m{delta % 60:02d}s"
+    if delta < 86400:
+        return f"{delta // 3600}h{(delta % 3600) // 60:02d}m"
+    return f"{delta // 86400}d{(delta % 86400) // 3600:02d}h"
+
+
+def human_duration(start_ts: Optional[str], end_ts: Optional[str]) -> str:
+    s = parse_iso(start_ts)
+    if not s:
+        return "-"
+    e = parse_iso(end_ts) or dt.datetime.now(dt.timezone.utc)
+    delta = max(0, int((e - s).total_seconds()))
+    if delta < 60:
+        return f"{delta}s"
+    if delta < 3600:
+        return f"{delta // 60}m{delta % 60:02d}s"
+    if delta < 86400:
+        return f"{delta // 3600}h{(delta % 3600) // 60:02d}m"
+    return f"{delta // 86400}d{(delta % 86400) // 3600:02d}h"
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
+
+
+def read_json(path: Path) -> Any:
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def safe_substitute(template: str, variables: Dict[str, str]) -> str:
+    """Substitute only known {key} placeholders without touching JSON braces."""
+    out = template
+    for k, v in variables.items():
+        out = out.replace("{" + k + "}", v)
+    return out
+
+
+def safe_shell_substitute(template: str, variables: Dict[str, str]) -> str:
+    """Substitute {key} placeholders in a shell command string safely according to quote context."""
+    if not variables:
+        return template
+    pattern = re.compile("|".join(re.escape("{" + k + "}") for k in variables))
+
+    def _quote_state_at(pos: int) -> str:
+        # Stack entries: "single", "double", "cmdsub"
+        stack: List[str] = []
+        pending_heredocs: List[Tuple[str, bool]] = []
+        i = 0
+        escaped = False
+        in_comment = False
+        while i < pos:
+            ch = template[i]
+            if in_comment:
+                if ch == "\n":
+                    in_comment = False
+                    # If heredocs were queued on this line, consume their bodies now
+                    i += 1
+                    while pending_heredocs and i < pos:
+                        delim, strip_tabs = pending_heredocs.pop(0)
+                        while i < pos:
+                            nl = template.find("\n", i)
+                            line_end = nl if nl != -1 else len(template)
+                            line_txt = template[i:line_end].rstrip("\r")
+                            check_txt = line_txt.lstrip("\t") if strip_tabs else line_txt
+                            i = line_end + 1 if nl != -1 else len(template)
+                            if check_txt == delim:
+                                break
+                    continue
+                i += 1
+                continue
+            top = stack[-1] if stack else "none"
+            if top == "single":
+                if ch == "'":
+                    stack.pop()
+                i += 1
+                continue
+            if escaped:
+                escaped = False
+                i += 1
+                continue
+            if ch == "\\":
+                escaped = True
+                i += 1
+                continue
+            if top == "double":
+                if ch == '"':
+                    stack.pop()
+                    i += 1
+                    continue
+                if ch == "$" and i + 1 < pos and template[i + 1] == "(":
+                    stack.append("cmdsub")
+                    i += 2
+                    continue
+                i += 1
+                continue
+            # Top is "none" or "cmdsub" (unquoted shell context)
+            if ch == "\n" and pending_heredocs:
+                i += 1
+                while pending_heredocs and i < pos:
+                    delim, strip_tabs = pending_heredocs.pop(0)
+                    while i < pos:
+                        nl = template.find("\n", i)
+                        line_end = nl if nl != -1 else len(template)
+                        line_txt = template[i:line_end].rstrip("\r")
+                        check_txt = line_txt.lstrip("\t") if strip_tabs else line_txt
+                        i = line_end + 1 if nl != -1 else len(template)
+                        if check_txt == delim:
+                            break
+                continue
+            if ch == "#" and (i == 0 or template[i - 1] in (" ", "\t", "\n", ";")):
+                in_comment = True
+                i += 1
+                continue
+            # Detect bash heredoc operator `<<` or `<<-` (not `<<<` here-string)
+            if ch == "<" and i + 1 < pos and template[i + 1] == "<" and not (i + 2 < len(template) and template[i + 2] == "<"):
+                j = i + 2
+                strip_tabs = False
+                if j < len(template) and template[j] == "-":
+                    strip_tabs = True
+                    j += 1
+                while j < len(template) and template[j] in (" ", "\t"):
+                    j += 1
+                m_del = re.match(r"""(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z0-9_.-]+))""", template[j:])
+                if m_del:
+                    delim = m_del.group(1) or m_del.group(2) or m_del.group(3)
+                    pending_heredocs.append((delim, strip_tabs))
+                    i = j + m_del.end()
+                    continue
+            if ch == "'":
+                stack.append("single")
+                i += 1
+                continue
+            if ch == '"':
+                stack.append("double")
+                i += 1
+                continue
+            if ch == "$" and i + 1 < pos and template[i + 1] == "(":
+                stack.append("cmdsub")
+                i += 2
+                continue
+            if ch == ")" and top == "cmdsub":
+                stack.pop()
+                i += 1
+                continue
+            i += 1
+        top = stack[-1] if stack else "none"
+        return top if top in ("single", "double") else "none"
+
+    def _repl(match: re.Match) -> str:
+        token = match.group(0)
+        val = variables[token[1:-1]]
+        state = _quote_state_at(match.start())
+        if state == "single":
+            return val.replace("'", "'\\''")
+        if state == "double":
+            return (
+                val.replace("\\", "\\\\")
+                .replace('"', '\\"')
+                .replace("$", "\\$")
+                .replace("`", "\\`")
+            )
+        return shlex.quote(val)
+
+    return pattern.sub(_repl, template)
+
+
+def _is_checkpoint_filename(path: Path) -> bool:
+    """Return True if the filename contains a checkpoint marker such as .ckp, .ckpt, or .checkpoint."""
+    low = path.name.lower()
+    return any(marker in low for marker in (".ckp", ".ckpt", ".checkpoint"))
+
+
+def _get_boot_id() -> Optional[str]:
+    """Return Linux /proc/sys/kernel/random/boot_id to prevent cross-reboot PID/PGID reuse kills."""
+    boot_path = Path("/proc/sys/kernel/random/boot_id")
+    if not boot_path.exists():
+        return None
+    try:
+        return boot_path.read_text(encoding="utf-8", errors="replace").strip() or None
+    except Exception:
+        return None
+
+
+def _pgid_matches_token(pgid: int, proc_token: str) -> bool:
+    """Return True iff at least one live process in `pgid` carries `LAB_ORCH_TASK_TOKEN=<proc_token>`."""
+    if not proc_token or not Path("/proc").is_dir():
+        return False
+    needle = f"LAB_ORCH_TASK_TOKEN={proc_token}".encode("utf-8")
+    pgid_str = str(pgid)
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat_raw = Path(entry.path, "stat").read_text(encoding="utf-8", errors="replace")
+                rparen = stat_raw.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat_raw[rparen + 2 :].split()
+                if len(fields) > 2 and fields[2] == pgid_str:
+                    env_bytes = Path(entry.path, "environ").read_bytes()
+                    if needle in env_bytes:
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _file_fingerprint(path: Path) -> Optional[Tuple[int, int, int, int, str]]:
+    """Return (ino, mtime_ns, ctime_ns, size, sha256_hex) to detect whether a pre-existing file actually changed."""
+    if not path.exists() or not path.is_file():
+        return None
+    try:
+        st = path.stat()
+        h = hashlib.sha256()
+        max_full = 16 * 1024 * 1024
+        with open(path, "rb") as fh:
+            if st.st_size <= max_full:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            else:
+                h.update(fh.read(1024 * 1024))
+                fh.seek(max(0, st.st_size - 1024 * 1024))
+                h.update(fh.read(1024 * 1024))
+                h.update(str(st.st_size).encode("ascii"))
+        return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, h.hexdigest())
+    except OSError:
+        return None
+
+
+def _backup_file_copy(path: Path, stage_dir: Path) -> Optional[Path]:
+    """Copy a pre-existing file into `<stage_dir>/.stale/` before overwriting it."""
+    if not path.exists() or not path.is_file():
+        return None
+    stale_dir = stage_dir / ".stale"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    dest = stale_dir / f"{path.name}.{int(time.time() * 1000)}_{uuid.uuid4().hex[:4]}"
+    try:
+        shutil.copy2(str(path), str(dest))
+        return dest
+    except Exception:
+        return None
+
+
+def _archive_file(path: Path, stage_dir: Path) -> Optional[Path]:
+    """Move an obsolete/planted file into `<stage_dir>/.stale/` instead of deleting it."""
+    if not path.exists() or not path.is_file():
+        return None
+    stale_dir = stage_dir / ".stale"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    dest = stale_dir / f"{path.name}.{int(time.time() * 1000)}_{uuid.uuid4().hex[:4]}"
+    try:
+        path.replace(dest)
+        return dest
+    except OSError:
+        try:
+            shutil.move(str(path), str(dest))
+            return dest
+        except Exception:
+            return None
+
+
+def _get_pid_starttime(pid: Optional[int]) -> Optional[str]:
+    """Return Linux /proc/<pid>/stat starttime (field 22) to guard against PID reuse."""
+    if not pid or pid <= 0:
+        return None
+    stat_path = Path(f"/proc/{pid}/stat")
+    if not stat_path.exists():
+        return None
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            return None
+        fields = raw[rparen + 2 :].split()
+        return fields[19] if len(fields) > 19 else None
+    except Exception:
+        return None
+
+
+def _terminate_verified_pgid(
+    pid: Optional[int],
+    expected_starttime: Optional[str],
+    grace_sec: float = 2.0,
+    pgid: Optional[int] = None,
+    expected_boot_id: Optional[str] = None,
+    proc_token: Optional[str] = None,
+) -> None:
+    """Terminate a process group with SIGTERM -> SIGKILL only when verified by PID starttime,
+    boot_id, and (when leader already exited) live process-group LAB_ORCH_TASK_TOKEN."""
+    cur_boot = _get_boot_id()
+    if cur_boot and expected_boot_id and expected_boot_id != cur_boot:
+        return
+
+    target_pgid: Optional[int] = None
+    if pid and pid > 0 and is_pid_alive(pid):
+        if Path("/proc").is_dir():
+            cur_start = _get_pid_starttime(pid)
+            if not expected_starttime or cur_start != expected_starttime:
+                return
+        try:
+            target_pgid = pgid or os.getpgid(pid)
+        except Exception:
+            target_pgid = pgid
+    elif pgid and pgid > 0 and _pgid_alive(pgid):
+        # Session leader already exited: only kill surviving process group if boot_id & task env token match
+        if Path("/proc").is_dir():
+            if not cur_boot or expected_boot_id != cur_boot or not proc_token:
+                return
+            if not _pgid_matches_token(pgid, proc_token):
+                return
+        target_pgid = pgid
+    else:
+        return
+
+    if target_pgid is not None:
+        try:
+            os.killpg(target_pgid, signal.SIGTERM)
+        except Exception:
+            if pid and is_pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except Exception:
+                    return
+            else:
+                return
+    elif pid and is_pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            return
+
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        if target_pgid is not None:
+            if not _pgid_alive(target_pgid):
+                return
+        elif not is_pid_alive(pid):
+            return
+        time.sleep(0.1)
+
+    if target_pgid is not None and _pgid_alive(target_pgid):
+        try:
+            os.killpg(target_pgid, signal.SIGKILL)
+        except Exception:
+            pass
+    elif pid and is_pid_alive(pid):
+        if Path("/proc").is_dir() and expected_starttime and _get_pid_starttime(pid) != expected_starttime:
+            return
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _tmux_target(session_name: str) -> str:
+    """Return exact tmux target name (`=name`) to prevent prefix matching."""
+    return session_name if session_name.startswith("=") else f"={session_name}"
+
+
+def is_pid_alive(pid: Optional[int]) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def tmux_session_exists(session_name: str) -> bool:
+    if not shutil.which("tmux"):
+        return False
+    try:
+        res = subprocess.run(
+            ["tmux", "has-session", "-t", _tmux_target(session_name)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return res.returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def resolve_binary(name: str, extra_paths: Optional[List[str]] = None) -> Optional[str]:
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in extra_paths or []:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+@contextmanager
+def _jobs_index_lock(exclusive: bool = True) -> Iterator[None]:
+    ORCHESTRATOR_HOME.mkdir(parents=True, exist_ok=True)
+    lock_path = JOBS_INDEX_PATH.with_suffix(".lock")
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        fh.close()
+
+
+def _read_jobs_index_unlocked(backup_on_corrupt: bool = False) -> Dict[str, Any]:
+    if not JOBS_INDEX_PATH.exists():
+        return {}
+    try:
+        data = read_json(JOBS_INDEX_PATH)
+        if not isinstance(data, dict):
+            raise ValueError("jobs_index.json root is not a JSON object")
+        return data
+    except Exception as exc:
+        if backup_on_corrupt:
+            backup = JOBS_INDEX_PATH.with_name(f"jobs_index.corrupt.{int(time.time())}.json")
+            try:
+                shutil.copy2(JOBS_INDEX_PATH, backup)
+                print(
+                    f"WARNING: Corrupt jobs index backed up to '{backup}' ({exc}).",
+                    file=sys.stderr,
+                )
+            except Exception:
+                pass
+        return {}
+
+
+def load_jobs_index() -> Dict[str, Any]:
+    if not JOBS_INDEX_PATH.exists():
+        return {}
+    with _jobs_index_lock(exclusive=False):
+        return _read_jobs_index_unlocked(backup_on_corrupt=False)
+
+
+def register_job(job_id: str, project_dir: Path, run_dir: Path, tmux_session: str, campaign_name: str) -> None:
+    ORCHESTRATOR_HOME.mkdir(parents=True, exist_ok=True)
+    with _jobs_index_lock(exclusive=True):
+        idx = _read_jobs_index_unlocked(backup_on_corrupt=True)
+        idx[job_id] = {
+            "job_id": job_id,
+            "campaign_name": campaign_name,
+            "project_dir": str(project_dir.resolve()),
+            "run_dir": str(run_dir.resolve()),
+            "tmux_session": tmux_session,
+            "registered_at": utc_now_iso(),
+        }
+        atomic_write_json(JOBS_INDEX_PATH, idx)
+
+
+def locate_run_dir(job_id: str, project_dir: Optional[str] = None) -> Path:
+    if project_dir:
+        cand = Path(project_dir).expanduser().resolve() / "_orchestration" / job_id
+        if cand.exists():
+            return cand
+    idx = load_jobs_index()
+    if job_id in idx:
+        cand = Path(idx[job_id]["run_dir"])
+        if cand.exists():
+            return cand
+    cwd_cand = Path.cwd().resolve() / "_orchestration" / job_id
+    if cwd_cand.exists():
+        return cwd_cand
+    raise FileNotFoundError(
+        f"Could not locate job '{job_id}'. Pass --project-dir <dir> or check `lab-orchestrator list`."
+    )
+
+
+def get_system_telemetry() -> Dict[str, Any]:
+    telemetry: Dict[str, Any] = {}
+    try:
+        l1, l5, l15 = os.getloadavg()
+        telemetry["cpu_loadavg"] = f"{l1:.2f}, {l5:.2f}, {l15:.2f} (cpus={os.cpu_count() or '?'})"
+    except Exception:
+        telemetry["cpu_loadavg"] = "unavailable"
+
+    try:
+        meminfo: Dict[str, int] = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    meminfo[parts[0].rstrip(":")] = int(parts[1])
+        total_gb = meminfo.get("MemTotal", 0) / (1024 * 1024)
+        avail_gb = meminfo.get("MemAvailable", 0) / (1024 * 1024)
+        used_gb = max(0.0, total_gb - avail_gb)
+        telemetry["ram"] = f"{used_gb:.1f}/{total_gb:.1f} GiB used ({avail_gb:.1f} GiB avail)"
+    except Exception:
+        if sys.platform == "darwin":
+            try:
+                proc_mem = subprocess.run(
+                    ["sysctl", "-n", "hw.memsize"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if proc_mem.returncode == 0 and proc_mem.stdout.strip().isdigit():
+                    total_gb = int(proc_mem.stdout.strip()) / (1024 ** 3)
+                    telemetry["ram"] = f"{total_gb:.1f} GiB total"
+                else:
+                    telemetry["ram"] = "unavailable"
+            except Exception:
+                telemetry["ram"] = "unavailable"
+        else:
+            telemetry["ram"] = "unavailable"
+
+    nvsmi = shutil.which("nvidia-smi")
+    if not nvsmi:
+        telemetry["gpu"] = "nvidia-smi not found"
+    else:
+        try:
+            proc = subprocess.run(
+                [
+                    nvsmi,
+                    "--query-gpu=index,name,utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                telemetry["gpu"] = " | ".join(line.strip() for line in proc.stdout.strip().splitlines())
+            else:
+                err = (proc.stderr or proc.stdout or "").strip().splitlines()
+                telemetry["gpu"] = f"unavailable ({err[0] if err else f'exit {proc.returncode}'})"
+        except Exception as exc:
+            telemetry["gpu"] = f"unavailable ({exc})"
+    return telemetry
+
+
+def tail_lines(path: Path, n: int = 15) -> List[str]:
+    if n <= 0 or not path.exists():
+        return []
+    try:
+        chunk_size = 65536
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            buf = b""
+            while pos > 0 and buf.count(b"\n") <= n:
+                read_len = min(chunk_size, pos)
+                pos -= read_len
+                fh.seek(pos)
+                buf = fh.read(read_len) + buf
+        text = buf.decode("utf-8", errors="replace")
+        return [ln.rstrip("\r\n") for ln in text.splitlines()[-n:]]
+    except Exception:
+        return []
+
+
+def classify_error(text: str, returncode: int, retry_exit_codes: Optional[List[int]] = None) -> str:
+    """Return 'fatal', 'transient', or 'error'."""
+    low = text.lower()
+    for pat in FATAL_ERROR_PATTERNS:
+        if re.search(pat, low):
+            return "fatal"
+    if retry_exit_codes and returncode in retry_exit_codes:
+        return "transient"
+    for pat in TRANSIENT_ERROR_PATTERNS:
+        if re.search(pat, low):
+            return "transient"
+    return "error"
+
+
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_positive_int(name: str, val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"spec.json '{name}' must be an integer >= 1 (got {val!r}).")
+    return val
+
+
+def normalize_spec(raw_spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and normalize a 4-tier campaign spec."""
+    if not isinstance(raw_spec, dict):
+        raise ValueError("spec.json root must be a JSON object.")
+    if "project_dir" not in raw_spec or not isinstance(raw_spec["project_dir"], str) or not raw_spec["project_dir"].strip():
+        raise ValueError("spec.json must define 'project_dir' as a non-empty string.")
+    project_dir = str(Path(raw_spec["project_dir"]).expanduser().resolve())
+
+    stages_in = raw_spec.get("stages")
+    if not isinstance(stages_in, dict):
+        raise ValueError("spec.json must contain a 'stages' object with keys from: 01_plan, 02_scientists, 03_qc, 04_final.")
+
+    unknown_stages = sorted(set(stages_in.keys()) - set(STAGES_ORDER))
+    if unknown_stages:
+        raise ValueError(
+            f"spec.json contains unknown stage key(s): {unknown_stages}. Allowed stages: {list(STAGES_ORDER)}."
+        )
+
+    raw_data_paths = raw_spec.get("raw_data_paths", [])
+    if raw_data_paths is None:
+        raw_data_paths = []
+    if not isinstance(raw_data_paths, list) or not all(isinstance(p, str) for p in raw_data_paths):
+        raise ValueError("spec.json 'raw_data_paths' must be a list of path strings.")
+
+    max_parallel_sci = _validate_positive_int(
+        "max_parallel_scientists", raw_spec.get("max_parallel_scientists", 4)
+    )
+    max_parallel_qc = _validate_positive_int(
+        "max_parallel_qc", raw_spec.get("max_parallel_qc", 2)
+    )
+    ext_poll = _validate_positive_int(
+        "external_poll_seconds", raw_spec.get("external_poll_seconds", DEFAULT_EXTERNAL_POLL_SEC)
+    )
+
+    backoff_in = raw_spec.get("backoff_schedule", DEFAULT_BACKOFF_SCHEDULE)
+    if not isinstance(backoff_in, list) or len(backoff_in) == 0:
+        raise ValueError("spec.json 'backoff_schedule' must be a non-empty list of positive numbers.")
+    backoff_schedule: List[float] = []
+    for item in backoff_in:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or float(item) <= 0:
+            raise ValueError(f"spec.json 'backoff_schedule' entries must be positive numbers (got {item!r}).")
+        backoff_schedule.append(float(item))
+
+    normalized_stages: Dict[str, List[Dict[str, Any]]] = {}
+    seen_ids: Dict[str, int] = {}
+    valid_backends = {"agy", "claude_cli", "shell", "external_handoff"}
+
+    for stage_idx, stage_name in enumerate(STAGES_ORDER):
+        raw_tasks = stages_in.get(stage_name, [])
+        if raw_tasks is None:
+            raw_tasks = []
+        if not isinstance(raw_tasks, list):
+            raise ValueError(f"Stage '{stage_name}' must be a list of task objects.")
+        norm_tasks = []
+        stage_declared_outputs: Dict[str, str] = {}
+        for idx, t in enumerate(raw_tasks):
+            if not isinstance(t, dict):
+                raise ValueError(f"Task #{idx} in stage '{stage_name}' must be a JSON object.")
+            tid = str(t.get("task_id") or f"{stage_name}_task_{idx + 1}")
+            if ".." in tid or not TASK_ID_RE.fullmatch(tid):
+                raise ValueError(
+                    f"Invalid task_id '{tid}'. Must match {TASK_ID_RE.pattern} and cannot contain '..'."
+                )
+            if tid in seen_ids:
+                raise ValueError(f"Duplicate task_id '{tid}' in spec.")
+            seen_ids[tid] = stage_idx
+            backend = t.get("backend")
+            if backend not in valid_backends:
+                raise ValueError(f"Task '{tid}' has unsupported backend '{backend}'. Expected one of {sorted(valid_backends)}.")
+            deps = t.get("depends_on", [])
+            if deps is None:
+                deps = []
+            if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+                raise ValueError(f"Task '{tid}' field 'depends_on' must be a list of task_id strings.")
+            # Guard against two parallel tasks in the same stage declaring the same output path
+            decl_outs: List[str] = []
+            if t.get("output_file"):
+                decl_outs.append(str(t["output_file"]))
+            for of in t.get("output_files", []) or []:
+                decl_outs.append(str(of))
+            for of_str in decl_outs:
+                if of_str in stage_declared_outputs and stage_declared_outputs[of_str] != tid:
+                    raise ValueError(
+                        f"Tasks '{stage_declared_outputs[of_str]}' and '{tid}' in stage '{stage_name}' share output '{of_str}'."
+                    )
+                stage_declared_outputs[of_str] = tid
+            nt = dict(t)
+            nt["task_id"] = tid
+            nt["stage"] = stage_name
+            nt["depends_on"] = list(deps)
+            norm_tasks.append(nt)
+        normalized_stages[stage_name] = norm_tasks
+
+    if not seen_ids:
+        raise ValueError("spec.json contains zero tasks across all 4 stages.")
+
+    # Validate all depends_on references exist and do not point to a later stage or self
+    for stage_idx, stage_name in enumerate(STAGES_ORDER):
+        for t in normalized_stages[stage_name]:
+            tid = t["task_id"]
+            for dep in t["depends_on"]:
+                if dep == tid:
+                    raise ValueError(f"Task '{tid}' cannot depend on itself.")
+                if dep not in seen_ids:
+                    raise ValueError(f"Task '{tid}' references unknown depends_on task_id '{dep}'.")
+                if seen_ids[dep] > stage_idx:
+                    raise ValueError(
+                        f"Task '{tid}' in stage '{stage_name}' cannot depend on later-stage task '{dep}'."
+                    )
+
+    spec = dict(raw_spec)
+    spec["project_dir"] = project_dir
+    spec["campaign_name"] = str(raw_spec.get("campaign_name") or Path(project_dir).name)
+    spec["stages"] = normalized_stages
+    spec["max_parallel_scientists"] = max_parallel_sci
+    spec["max_parallel_qc"] = max_parallel_qc
+    spec["backoff_schedule"] = backoff_schedule
+    spec["external_poll_seconds"] = ext_poll
+    spec["raw_data_paths"] = list(raw_data_paths)
+    return spec
+
+
+def make_initial_state(spec: Dict[str, Any], job_id: str, run_dir: Path, tmux_session: str) -> Dict[str, Any]:
+    now = utc_now_iso()
+    tasks_state: Dict[str, Any] = {}
+    for stage_name in STAGES_ORDER:
+        for t in spec["stages"][stage_name]:
+            tid = t["task_id"]
+            tasks_state[tid] = {
+                "task_id": tid,
+                "stage": stage_name,
+                "backend": t["backend"],
+                "role": t.get("role", ""),
+                "status": "pending",
+                "pid": None,
+                "pgid": None,
+                "pid_starttime": None,
+                "boot_id": None,
+                "proc_token": None,
+                "stashed_outputs": {},
+                "started_at": None,
+                "ended_at": None,
+                "heartbeat_at": None,
+                "retries": 0,
+                "last_error": None,
+                "output_files": [],
+                "log_file": str(run_dir / "logs" / f"{tid}.log"),
+            }
+    return {
+        "job_id": job_id,
+        "campaign_name": spec["campaign_name"],
+        "project_dir": spec["project_dir"],
+        "run_dir": str(run_dir),
+        "tmux_session": tmux_session,
+        "orchestrator_pid": None,
+        "orchestrator_pid_starttime": None,
+        "status": "pending",
+        "current_stage": None,
+        "created_at": now,
+        "updated_at": now,
+        "heartbeat_at": now,
+        "tasks": tasks_state,
+    }
+
+
+def tier_instruction_prefix(stage: str, task: Dict[str, Any], ctx: Dict[str, str]) -> str:
+    """Enforce the 4-tier scientific protocol when auto-wrapping LLM prompts."""
+    if not task.get("auto_wrap_tier_instructions", True):
+        return ""
+    raw_paths = [safe_substitute(str(p), ctx) for p in (task.get("raw_inputs") or [])]
+    raw_block = "\n".join(f"  - {p}" for p in raw_paths) if raw_paths else f"  - {ctx['raw_files']}"
+
+    if stage == "01_plan":
+        return (
+            "ROLE: Stage 1 Head Scientist / Router.\n"
+            f"Read the research goal and verify the raw data paths on disk:\n{raw_block}\n"
+            f"Write a structured JSON plan into {ctx['output_file']} containing task routing, "
+            "explicit raw-file inputs per scientist worker, statistical controls/null hypotheses, "
+            "and objective verification criteria.\n\n"
+        )
+    if stage == "02_scientists":
+        return (
+            "ROLE: Stage 2 Parallel Scientist Worker.\n"
+            f"Ground every computation, statistic, and claim directly in the raw files on disk:\n{raw_block}\n"
+            "Never rely solely on another agent's summary. Cite exact file paths, sample sizes, "
+            "effect sizes, test statistics, and null controls.\n"
+            f"Save your structured output to {ctx['output_file']}.\n\n"
+        )
+    if stage == "03_qc":
+        return (
+            "ROLE: Stage 3 Quality-Check Head Scientist (Adversarial Auditor).\n"
+            f"Audit the Stage 2 outputs directly against the raw files on disk:\n{raw_block}\n"
+            "Verify every number, statistical test, control/null distribution, and logical claim.\n"
+            f"Write strict JSON to {ctx['output_file']} with top-level keys:\n"
+            '  {"audited_tasks": ["<stage2_task_id>", ...], "overall_status": "pass|revise|fail", '
+            '"claims": [{"claim": "...", "verdict": "supported|needs_rewording|unsupported", '
+            '"evidence_file": "...", "evidence_lines": "...", "notes": "..."}]}\n\n'
+        )
+    if stage == "04_final":
+        return (
+            "ROLE: Stage 4 Final Presenter.\n"
+            f"Read the QC summary ({ctx['qc_dir']}/qc_summary.json) and Stage 3 audit verdicts in {ctx['qc_dir']}.\n"
+            "Synthesize ONLY QC-verified ('supported') results into the final deliverable.\n"
+            "Formatting rules: formal PhD-level scientific prose, sans-serif figures (Calibri for slides), "
+            "NO em dashes, and NO semicolons.\n"
+            f"Save final deliverable(s) in {ctx['final_dir']}.\n\n"
+        )
+    return ""
+
+
+class CampaignRunner:
+    def __init__(self, run_dir: Path, resume: bool = False):
+        self.run_dir = run_dir.resolve()
+        self.spec_path = self.run_dir / "spec.json"
+        self.state_path = self.run_dir / "state.json"
+        self.orch_log = self.run_dir / "logs" / "_orchestrator.log"
+        self.spec: Dict[str, Any] = read_json(self.spec_path)
+        self.state: Dict[str, Any] = read_json(self.state_path)
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.active_procs: Dict[str, subprocess.Popen] = {}
+        self.resume = resume
+
+    def log(self, msg: str) -> None:
+        line = f"[{utc_now_iso()}] {msg}\n"
+        with self.lock:
+            self.orch_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.orch_log, "a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+
+    def save_state(self) -> None:
+        with self.lock:
+            now = utc_now_iso()
+            self.state["updated_at"] = now
+            self.state["heartbeat_at"] = now
+            atomic_write_json(self.state_path, self.state)
+
+    def update_task(self, task_id: str, **fields: Any) -> None:
+        with self.lock:
+            now = utc_now_iso()
+            t = self.state["tasks"][task_id]
+            t.update(fields)
+            t["heartbeat_at"] = now
+            self.state["updated_at"] = now
+            self.state["heartbeat_at"] = now
+            atomic_write_json(self.state_path, self.state)
+
+    def _handle_signal(self, signum: int, _frame: Any) -> None:
+        # Lock-free, signal-safe: never acquire self.lock or do file I/O here.
+        self.stop_event.set()
+
+    def expected_output_paths(self, task: Dict[str, Any]) -> List[Path]:
+        stage_dir = self.run_dir / task["stage"]
+        outs: List[Path] = []
+        if task.get("output_file"):
+            p = Path(safe_substitute(str(task["output_file"]), self._base_vars(task)))
+            outs.append(p if p.is_absolute() else (self.run_dir / p))
+        for item in task.get("output_files", []):
+            p = Path(safe_substitute(str(item), self._base_vars(task)))
+            outs.append(p if p.is_absolute() else (self.run_dir / p))
+        if not outs:
+            default_ext = "json" if task["backend"] in ("agy", "claude_cli") else "done"
+            if task["backend"] == "external_handoff":
+                outs.append(stage_dir / f"{task['task_id']}_DONE.json")
+            else:
+                outs.append(stage_dir / f"{task['task_id']}_output.{default_ext}")
+        return outs
+
+    def _base_vars(self, task: Dict[str, Any]) -> Dict[str, str]:
+        stage_dir = self.run_dir / task["stage"]
+        base = {
+            "project_dir": self.spec["project_dir"],
+            "run_dir": str(self.run_dir),
+            "job_id": self.state["job_id"],
+            "campaign_name": self.spec["campaign_name"],
+            "stage": task["stage"],
+            "stage_dir": str(stage_dir),
+            "task_id": task["task_id"],
+            "plan_dir": str(self.run_dir / "01_plan"),
+            "scientists_dir": str(self.run_dir / "02_scientists"),
+            "qc_dir": str(self.run_dir / "03_qc"),
+            "final_dir": str(self.run_dir / "04_final"),
+            "logs_dir": str(self.run_dir / "logs"),
+        }
+        raw_list = [safe_substitute(str(p), base) for p in (task.get("raw_inputs") or self.spec.get("raw_data_paths") or [])]
+        base["raw_files"] = ", ".join(raw_list)
+        return base
+
+    def _task_outputs_valid(self, task: Dict[str, Any]) -> bool:
+        tstate = self.state["tasks"][task["task_id"]]
+        paths = [Path(p) for p in tstate.get("output_files", [])]
+        if not paths:
+            paths = self.expected_output_paths(task)
+        if not paths:
+            return False
+        for p in paths:
+            if not p.exists():
+                return False
+            if p.is_file() and p.stat().st_size == 0:
+                return False
+        return True
+
+    def _sleep_interruptible(self, seconds: float, task_id: str) -> bool:
+        """Sleep up to `seconds`, emitting heartbeats every 15s. Returns False if cancelled."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if self.stop_event.is_set():
+                return False
+            chunk = min(HEARTBEAT_INTERVAL_SEC, max(0.2, deadline - time.monotonic()))
+            time.sleep(chunk)
+            self.update_task(task_id)
+        return not self.stop_event.is_set()
+
+    def _compute_backoff(self, attempt_idx: int) -> float:
+        sched = self.spec.get("backoff_schedule") or DEFAULT_BACKOFF_SCHEDULE
+        base = float(sched[min(attempt_idx, len(sched) - 1)])
+        jitter = random.uniform(0.0, max(1.0, base * 0.2))
+        return base + jitter
+
+    def _is_cancelling(self) -> bool:
+        return self.stop_event.is_set() or (self.run_dir / ".cancelling").exists()
+
+    def _classify_protected_outputs(
+        self, task: Dict[str, Any], outputs: List[Path]
+    ) -> Tuple[set[Path], Dict[Path, Tuple[int, int, int, int, str]]]:
+        """Return (protected_paths, external_preexisting_fingerprints).
+
+        - Checkpoints (`.ckp`/`.ckpt`/`.checkpoint`) and `resume_files` (outside `03_qc`) are
+          protected from stashing/deletion and NOT required to change.
+        - Pre-existing project files outside `run_dir` (outside `03_qc`) are also kept in place
+          (protected from stashing/deletion), but their pre-run fingerprint is recorded so the
+          task must actually update them (or emit stdout for LLM primary_output) to pass.
+        """
+        if task["stage"] == "03_qc":
+            return set(), {}
+        base_vars = self._base_vars(task)
+        checkpoint_exempt: set[Path] = set()
+        for rf in task.get("resume_files", []) or []:
+            p = Path(safe_substitute(str(rf), base_vars))
+            checkpoint_exempt.add((p if p.is_absolute() else (self.run_dir / p)).resolve())
+        run_root = self.run_dir.resolve()
+        external_fps: Dict[Path, Tuple[int, int, int, int, str]] = {}
+        for p in outputs:
+            rp = p.resolve()
+            if _is_checkpoint_filename(p):
+                checkpoint_exempt.add(rp)
+                continue
+            if rp in checkpoint_exempt:
+                continue
+            if p.exists() and p.is_file():
+                try:
+                    rp.relative_to(run_root)
+                except ValueError:
+                    fp = _file_fingerprint(p)
+                    if fp is not None:
+                        external_fps[p] = fp
+        protected = checkpoint_exempt | {p.resolve() for p in external_fps}
+        return protected, external_fps
+
+    def _protected_outputs(self, task: Dict[str, Any], outputs: List[Path]) -> set[Path]:
+        """Return resolved paths that must never be stashed or deleted by retries/cleanup."""
+        protected, _ = self._classify_protected_outputs(task, outputs)
+        return protected
+
+    def _stash_declared_outputs(
+        self, task: Dict[str, Any], outputs: List[Path], protected: set[Path]
+    ) -> Dict[Path, Path]:
+        """Move non-protected pre-existing outputs inside run_dir to `<stage_dir>/.stale/` and record in state."""
+        stage_dir = self.run_dir / task["stage"]
+        stashed: Dict[Path, Path] = {}
+        for p in outputs:
+            if not p.exists() or not p.is_file():
+                continue
+            if p.resolve() in protected:
+                continue
+            archived = _archive_file(p, stage_dir)
+            if archived is not None:
+                stashed[p] = archived
+        if stashed:
+            self.update_task(
+                task["task_id"],
+                stashed_outputs={str(k): str(v) for k, v in stashed.items()},
+            )
+        return stashed
+
+    def _restore_stashed_outputs(self, task_id: str, stashed: Dict[Path, Path], stage_name: str) -> None:
+        """Restore stashed pre-existing outputs on failure (never restoring quarantined 03_qc files)."""
+        if stage_name != "03_qc" and stashed:
+            for orig_path, archived_path in stashed.items():
+                if not orig_path.exists() and archived_path.exists():
+                    try:
+                        orig_path.parent.mkdir(parents=True, exist_ok=True)
+                        archived_path.replace(orig_path)
+                    except OSError:
+                        try:
+                            shutil.move(str(archived_path), str(orig_path))
+                        except Exception:
+                            pass
+        if stashed:
+            self.update_task(task_id, stashed_outputs={})
+
+    def _run_subprocess_streaming(
+        self,
+        task_id: str,
+        cmd: List[str],
+        cwd: str,
+        log_path: Path,
+        env_extra: Optional[Dict[str, str]] = None,
+        capture_stdout_file: Optional[Path] = None,
+        capture_overwrite_if_fp: Optional[Tuple[int, int, int, int, str]] = None,
+        backup_stage_dir: Optional[Path] = None,
+    ) -> Tuple[int, str]:
+        """Run a subprocess with timeout=None, live log streaming, and periodic heartbeats."""
+        env = os.environ.copy()
+        local_bin = str(Path.home() / ".local" / "bin")
+        if local_bin not in env.get("PATH", ""):
+            env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+        if env_extra:
+            env.update({k: str(v) for k, v in env_extra.items()})
+        proc_token = f"{self.state['job_id']}:{task_id}:{uuid.uuid4().hex[:8]}"
+        env["LAB_ORCH_TASK_TOKEN"] = proc_token
+
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        captured_stdout_chunks: List[str] = []
+        recent_tail: List[str] = []
+
+        if self._is_cancelling():
+            return 130, ""
+
+        with open(log_path, "a", encoding="utf-8") as log_fh:
+            log_fh.write(f"\n=== [{utc_now_iso()}] EXEC: {' '.join(shlex.quote(c) for c in cmd)} ===\n")
+            log_fh.flush()
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
+            with self.lock:
+                self.active_procs[task_id] = proc
+            proc_pgid: Optional[int] = None
+            try:
+                proc_pgid = os.getpgid(proc.pid)
+            except Exception:
+                proc_pgid = proc.pid
+            self.update_task(
+                task_id,
+                pid=proc.pid,
+                pgid=proc_pgid,
+                pid_starttime=_get_pid_starttime(proc.pid),
+                boot_id=_get_boot_id(),
+                proc_token=proc_token,
+                status="running",
+            )
+
+            io_lock = threading.Lock()
+
+            def pump(stream: Any, prefix: str, record_stdout: bool) -> None:
+                try:
+                    for line in iter(stream.readline, ""):
+                        with io_lock:
+                            log_fh.write(f"{prefix}{line}" if prefix else line)
+                            log_fh.flush()
+                            recent_tail.append(line)
+                            if len(recent_tail) > 120:
+                                del recent_tail[:60]
+                            if record_stdout:
+                                captured_stdout_chunks.append(line)
+                finally:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+            t_out = threading.Thread(target=pump, args=(proc.stdout, "", capture_stdout_file is not None), daemon=True)
+            t_err = threading.Thread(target=pump, args=(proc.stderr, "[stderr] ", False), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            # Zero timeout wait loop with periodic heartbeats
+            while proc.poll() is None:
+                if self._is_cancelling():
+                    self.stop_event.set()
+                    pgid: Optional[int] = None
+                    try:
+                        pgid = os.getpgid(proc.pid)
+                        os.killpg(pgid, signal.SIGTERM)
+                    except Exception:
+                        proc.terminate()
+                    kill_deadline = time.monotonic() + 2.0
+                    while time.monotonic() < kill_deadline:
+                        if pgid is not None:
+                            if not _pgid_alive(pgid):
+                                break
+                        elif proc.poll() is not None:
+                            break
+                        time.sleep(0.1)
+                    if pgid is not None and _pgid_alive(pgid):
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except Exception:
+                            pass
+                    elif proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    break
+                time.sleep(min(HEARTBEAT_INTERVAL_SEC, 2.0))
+                self.update_task(task_id)
+
+            rc = proc.wait()
+            t_out.join(timeout=10)
+            t_err.join(timeout=10)
+
+            with self.lock:
+                self.active_procs.pop(task_id, None)
+
+            log_fh.write(f"=== [{utc_now_iso()}] EXIT CODE: {rc} ===\n")
+            log_fh.flush()
+
+        if capture_stdout_file is not None and rc == 0:
+            unchanged_preexisting = (
+                capture_overwrite_if_fp is not None
+                and _file_fingerprint(capture_stdout_file) == capture_overwrite_if_fp
+            )
+            if (not capture_stdout_file.exists() or capture_stdout_file.stat().st_size == 0) or unchanged_preexisting:
+                raw_out = "".join(captured_stdout_chunks).strip()
+                if raw_out:
+                    text_to_write = raw_out
+                    if capture_stdout_file.suffix.lower() != ".json":
+                        try:
+                            parsed = json.loads(raw_out)
+                            if isinstance(parsed, dict):
+                                for k in ("response", "result"):
+                                    if isinstance(parsed.get(k), str):
+                                        text_to_write = parsed[k]
+                                        break
+                        except Exception:
+                            pass
+                    if text_to_write.strip():
+                        if unchanged_preexisting and backup_stage_dir is not None:
+                            _backup_file_copy(capture_stdout_file, backup_stage_dir)
+                        atomic_write_text(capture_stdout_file, text_to_write + "\n")
+
+        return rc, "".join(recent_tail[-60:])
+
+    def _run_llm_backend(self, task: Dict[str, Any], backend: str) -> None:
+        task_id = task["task_id"]
+        stage = task["stage"]
+        log_path = self.run_dir / "logs" / f"{task_id}.log"
+        outputs = self.expected_output_paths(task)
+        primary_output = outputs[0]
+
+        base_vars = self._base_vars(task)
+        base_vars["output_file"] = str(primary_output)
+        prompt_body = safe_substitute(str(task.get("prompt", "")), base_vars)
+        full_prompt = tier_instruction_prefix(stage, task, base_vars) + prompt_body
+
+        # Avoid OS ARG_MAX / E2BIG failures on very large prompts
+        cli_prompt = full_prompt
+        if len(full_prompt.encode("utf-8")) > 65536:
+            prompt_file = self.run_dir / "logs" / f"{task_id}_prompt.txt"
+            atomic_write_text(prompt_file, full_prompt)
+            cli_prompt = (
+                f"Read and execute the complete task instructions stored in {prompt_file}. "
+                f"Write your output to {primary_output}."
+            )
+
+        output_format = str(task.get("output_format", "json"))
+        cwd = safe_substitute(str(task.get("cwd") or self.spec["project_dir"]), base_vars)
+
+        if backend == "agy":
+            exe = resolve_binary("agy", [str(Path.home() / ".local" / "bin" / "agy")])
+            if not exe:
+                raise RuntimeError("`agy` binary not found in PATH or ~/.local/bin/agy.")
+            resolved_model = resolve_agy_model(stage, task, self.spec)
+            cmd = [exe, "-p", cli_prompt, "--output-format", output_format, "--print-timeout", "0"]
+            cmd += ["--model", resolved_model]
+            if task.get("effort"):
+                cmd += ["--effort", str(task["effort"])]
+            if task.get("mode"):
+                cmd += ["--mode", str(task["mode"])]
+            if task.get("json_schema"):
+                cmd += ["--json-schema", safe_substitute(str(task["json_schema"]), base_vars)]
+            for add_dir in task.get("add_dirs", []):
+                cmd += ["--add-dir", safe_substitute(str(add_dir), base_vars)]
+            if task.get("sandbox"):
+                cmd.append("--sandbox")
+            if task.get("dangerously_skip_permissions"):
+                cmd.append("--dangerously-skip-permissions")
+        else:
+            exe = resolve_binary("claude", [str(Path.home() / ".local" / "bin" / "claude")])
+            if not exe:
+                raise RuntimeError("`claude` CLI binary not found in PATH or ~/.local/bin/claude.")
+            cmd = [exe, "-p", cli_prompt, "--output-format", output_format]
+            if task.get("model"):
+                cmd += ["--model", str(task["model"])]
+            if task.get("permission_mode"):
+                cmd += ["--permission-mode", str(task["permission_mode"])]
+            for add_dir in task.get("add_dirs", []):
+                cmd += ["--add-dir", safe_substitute(str(add_dir), base_vars)]
+
+        retry_attempt = self.state["tasks"][task_id].get("retries", 0)
+        max_non_transient = int(task.get("max_non_transient_retries", 2))
+        non_transient_count = 0
+        strict_outputs = bool(task.get("strict_outputs", True))
+        protected, external_fps = self._classify_protected_outputs(task, outputs)
+        stashed = self._stash_declared_outputs(task, outputs, protected) if strict_outputs else {}
+
+        try:
+            while not self._is_cancelling():
+                attempt_fps = {p: _file_fingerprint(p) for p in external_fps}
+                rc, tail = self._run_subprocess_streaming(
+                    task_id=task_id,
+                    cmd=cmd,
+                    cwd=cwd,
+                    log_path=log_path,
+                    env_extra=task.get("env"),
+                    capture_stdout_file=primary_output,
+                    capture_overwrite_if_fp=attempt_fps.get(primary_output),
+                    backup_stage_dir=self.run_dir / stage,
+                )
+                if self._is_cancelling():
+                    self._restore_stashed_outputs(task_id, stashed, stage)
+                    return
+
+                if rc == 0:
+                    missing = [str(p) for p in outputs if not p.exists() or p.stat().st_size == 0]
+                    if missing and strict_outputs:
+                        raise RuntimeError(
+                            f"{backend} task '{task_id}' exited 0 but expected output(s) missing/empty: {missing}"
+                        )
+                    unchanged = [
+                        str(p) for p, pre_fp in attempt_fps.items()
+                        if pre_fp is not None and _file_fingerprint(p) == pre_fp
+                    ]
+                    if unchanged and strict_outputs:
+                        raise RuntimeError(
+                            f"{backend} task '{task_id}' exited 0 but pre-existing output(s) were not updated: {unchanged}"
+                        )
+                    self.update_task(
+                        task_id,
+                        status="done",
+                        pid=None,
+                        pgid=None,
+                        pid_starttime=None,
+                        boot_id=None,
+                        proc_token=None,
+                        stashed_outputs={},
+                        ended_at=utc_now_iso(),
+                        last_error=None,
+                        output_files=[str(p) for p in outputs if p.exists()],
+                    )
+                    return
+
+                # Clean up only non-protected partial files created by this failed attempt before retry
+                if strict_outputs:
+                    for p in outputs:
+                        if p.resolve() not in protected and p.exists() and p.is_file():
+                            try:
+                                p.unlink()
+                            except OSError:
+                                pass
+
+                err_kind = classify_error(tail, rc, task.get("retry_exit_codes"))
+                if err_kind == "fatal":
+                    raise RuntimeError(f"{backend} fatal error (exit {rc}): {tail.strip()[-400:]}")
+
+                if err_kind == "transient" or task.get("retry_all_errors", True):
+                    if err_kind != "transient":
+                        non_transient_count += 1
+                        if non_transient_count > max_non_transient:
+                            raise RuntimeError(f"{backend} failed after {non_transient_count} non-transient attempts (exit {rc}): {tail.strip()[-400:]}")
+                    sleep_s = self._compute_backoff(retry_attempt)
+                    retry_attempt += 1
+                    err_msg = f"{err_kind} error (exit {rc}); sleeping {sleep_s:.1f}s before retry #{retry_attempt}"
+                    self.log(f"[{task_id}] {err_msg}")
+                    with open(log_path, "a", encoding="utf-8") as fh:
+                        fh.write(f"=== [{utc_now_iso()}] RETRY WAIT: {err_msg} ===\n")
+                    self.update_task(task_id, status="waiting_retry", pid=None, pgid=None, pid_starttime=None, boot_id=None, proc_token=None, retries=retry_attempt, last_error=err_msg)
+                    if not self._sleep_interruptible(sleep_s, task_id):
+                        self._restore_stashed_outputs(task_id, stashed, stage)
+                        return
+                else:
+                    raise RuntimeError(f"{backend} exited with code {rc}: {tail.strip()[-400:]}")
+        except Exception:
+            self._restore_stashed_outputs(task_id, stashed, stage)
+            raise
+
+    def _run_shell_backend(self, task: Dict[str, Any]) -> None:
+        task_id = task["task_id"]
+        log_path = self.run_dir / "logs" / f"{task_id}.log"
+        outputs = self.expected_output_paths(task)
+        base_vars = self._base_vars(task)
+        base_vars["output_file"] = str(outputs[0])
+
+        cwd = safe_substitute(str(task.get("cwd") or self.spec["project_dir"]), base_vars)
+        raw_cmd = task.get("command")
+        if not raw_cmd:
+            raise ValueError(f"Shell task '{task_id}' requires a 'command' field.")
+        if isinstance(raw_cmd, list):
+            cmd = [safe_substitute(str(c), base_vars) for c in raw_cmd]
+        else:
+            cmd = ["bash", "-lc", safe_shell_substitute(str(raw_cmd), base_vars)]
+
+        retry_exit_codes = task.get("retry_exit_codes", [75, 124])
+        retry_on_failure = bool(task.get("retry_on_failure", False))
+        max_retries = task.get("max_retries")  # None means unlimited for transient errors
+        retry_attempt = self.state["tasks"][task_id].get("retries", 0)
+        strict_outputs = bool(task.get("strict_outputs", True))
+        has_declared_outputs = bool(task.get("output_file") or task.get("output_files"))
+        protected, external_fps = self._classify_protected_outputs(task, outputs)
+        stashed = self._stash_declared_outputs(task, outputs, protected) if (strict_outputs and has_declared_outputs) else {}
+
+        try:
+            while not self._is_cancelling():
+                attempt_fps = {p: _file_fingerprint(p) for p in external_fps}
+                rc, tail = self._run_subprocess_streaming(
+                    task_id=task_id,
+                    cmd=cmd,
+                    cwd=cwd,
+                    log_path=log_path,
+                    env_extra=task.get("env"),
+                )
+                if self._is_cancelling():
+                    self._restore_stashed_outputs(task_id, stashed, task["stage"])
+                    return
+
+                if rc == 0:
+                    missing = [str(p) for p in outputs if not p.exists() or p.stat().st_size == 0]
+                    if missing and strict_outputs and has_declared_outputs:
+                        raise RuntimeError(f"Shell task '{task_id}' exited 0 but expected outputs missing/empty: {missing}")
+                    unchanged = [
+                        str(p) for p, pre_fp in attempt_fps.items()
+                        if pre_fp is not None and _file_fingerprint(p) == pre_fp
+                    ]
+                    if unchanged and strict_outputs and has_declared_outputs:
+                        raise RuntimeError(
+                            f"Shell task '{task_id}' exited 0 but pre-existing output(s) were not updated: {unchanged}"
+                        )
+                    if not has_declared_outputs:
+                        atomic_write_json(outputs[0], {"task_id": task_id, "status": "done", "ended_at": utc_now_iso()})
+                    self.update_task(
+                        task_id,
+                        status="done",
+                        pid=None,
+                        pgid=None,
+                        pid_starttime=None,
+                        boot_id=None,
+                        proc_token=None,
+                        stashed_outputs={},
+                        ended_at=utc_now_iso(),
+                        last_error=None,
+                        output_files=[str(p) for p in outputs if p.exists()],
+                    )
+                    return
+
+                # Shell tasks retry only on retry_exit_codes (or explicit retry_on_failure / retry_on_text_patterns)
+                if retry_exit_codes and rc in retry_exit_codes:
+                    err_kind = "transient"
+                elif task.get("retry_on_text_patterns", False):
+                    err_kind = classify_error(tail, rc, retry_exit_codes)
+                else:
+                    err_kind = "error"
+                should_retry = (err_kind == "transient") or retry_on_failure
+                if should_retry and (max_retries is None or retry_attempt < int(max_retries)):
+                    sleep_s = self._compute_backoff(retry_attempt)
+                    retry_attempt += 1
+                    err_msg = f"shell exit {rc} ({err_kind}); sleeping {sleep_s:.1f}s before retry #{retry_attempt}"
+                    self.log(f"[{task_id}] {err_msg}")
+                    with open(log_path, "a", encoding="utf-8") as fh:
+                        fh.write(f"=== [{utc_now_iso()}] RETRY WAIT: {err_msg} ===\n")
+                    self.update_task(task_id, status="waiting_retry", pid=None, pgid=None, pid_starttime=None, boot_id=None, proc_token=None, retries=retry_attempt, last_error=err_msg)
+                    if not self._sleep_interruptible(sleep_s, task_id):
+                        self._restore_stashed_outputs(task_id, stashed, task["stage"])
+                        return
+                else:
+                    raise RuntimeError(f"Shell task '{task_id}' failed (exit {rc}): {tail.strip()[-400:]}")
+        except Exception:
+            self._restore_stashed_outputs(task_id, stashed, task["stage"])
+            raise
+
+    def _run_external_handoff(self, task: Dict[str, Any]) -> None:
+        task_id = task["task_id"]
+        stage_dir = self.run_dir / task["stage"]
+        log_path = self.run_dir / "logs" / f"{task_id}.log"
+        base_vars = self._base_vars(task)
+
+        req_path = stage_dir / f"{task_id}_REQUEST.md"
+        done_path = stage_dir / f"{task_id}_DONE.json"
+        base_vars["request_file"] = str(req_path)
+        base_vars["done_file"] = str(done_path)
+
+        expected_artifacts = [
+            safe_substitute(str(p), base_vars)
+            for p in (task.get("expected_outputs") or task.get("output_files") or [])
+        ]
+        raw_inputs = [
+            safe_substitute(str(p), base_vars)
+            for p in (task.get("raw_inputs") or self.spec.get("raw_data_paths") or [])
+        ]
+        instructions = safe_substitute(str(task.get("instructions") or task.get("prompt") or ""), base_vars)
+
+        # On resume, archive any stale non-done/invalid DONE.json so the task waits for a fresh handoff
+        if self.resume and done_path.exists():
+            should_archive = False
+            try:
+                old_payload = read_json(done_path)
+                if not isinstance(old_payload, dict):
+                    should_archive = True
+                elif "task_id" in old_payload and str(old_payload["task_id"]) != task_id:
+                    should_archive = True
+                elif str(old_payload.get("status", "")).lower().strip() != "done":
+                    should_archive = True
+            except Exception:
+                should_archive = True
+            if should_archive:
+                archived = _archive_file(done_path, stage_dir)
+                if archived is not None:
+                    self.log(f"[{task_id}] Archived stale/invalid DONE marker to {archived.name} on resume.")
+
+        qc_req_block = ""
+        if task["stage"] == "03_qc":
+            sci_ids = [t["task_id"] for t in self.spec["stages"].get("02_scientists", [])]
+            qc_req_block = (
+                "\n\n## Stage 3 QC Verdict Requirements\n"
+                "Every QC JSON file must be a JSON object with:\n"
+                f"- `\"audited_tasks\"`: list covering the audited Stage 2 task IDs (stage 2 tasks in this campaign: `{json.dumps(sci_ids)}`)\n"
+                "- `\"overall_status\"`: one of `\"pass\"`, `\"revise\"`, or `\"fail\"`\n"
+                "- `\"claims\"`: non-empty list of objects where each `\"verdict\"` is one of `\"supported\"`, `\"needs_rewording\"`, or `\"unsupported\"`\n"
+            )
+
+        req_md = (
+            f"# External Handoff Request: `{task_id}`\n\n"
+            f"- **Job ID:** `{self.state['job_id']}`\n"
+            f"- **Campaign:** {self.spec['campaign_name']}\n"
+            f"- **Stage:** `{task['stage']}`\n"
+            f"- **Target App / Endpoint:** {task.get('target_app', 'Claude Science Desktop / Managed Bio-Model Endpoint')}\n"
+            f"- **Project Directory:** `{self.spec['project_dir']}`\n"
+            f"- **Created (UTC):** {utc_now_iso()}\n\n"
+            f"## Raw File Inputs\n"
+            + ("\n".join(f"- `{p}`" for p in raw_inputs) if raw_inputs else "- *(see project directory)*")
+            + "\n\n## Task Instructions\n"
+            + instructions
+            + qc_req_block
+            + "\n\n## Expected Output Artifacts\n"
+            + ("\n".join(f"- `{p}`" for p in expected_artifacts) if expected_artifacts else "- *(list produced paths in DONE.json)*")
+            + "\n\n## Completion Signal (Write Atomically When Finished)\n"
+            f"Write valid JSON to `{done_path}`:\n"
+            "```json\n"
+            "{\n"
+            f'  "task_id": "{task_id}",\n'
+            '  "status": "done",\n'
+            '  "completed_at": "YYYY-MM-DDTHH:MM:SSZ",\n'
+            '  "output_files": ["/abs/path/to/result1", "/abs/path/to/result2"],\n'
+            '  "summary": "Brief factual summary of computed results"\n'
+            "}\n"
+            "```\n"
+        )
+        atomic_write_text(req_path, req_md)
+        poll_sec = int(task.get("poll_interval_seconds", self.spec.get("external_poll_seconds", DEFAULT_EXTERNAL_POLL_SEC)))
+
+        self.log(f"[{task_id}] External handoff written to {req_path}; polling for {done_path} every {poll_sec}s (no timeout).")
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"[{utc_now_iso()}] Wrote request: {req_path}\n")
+            fh.write(f"[{utc_now_iso()}] Waiting for completion marker: {done_path} (poll={poll_sec}s, timeout=None)\n")
+        self.update_task(task_id, status="awaiting_external", pid=None, output_files=[str(done_path)])
+
+        while not self.stop_event.is_set():
+            if done_path.exists() and done_path.stat().st_size > 0:
+                try:
+                    payload = read_json(done_path)
+                except json.JSONDecodeError:
+                    # Might be mid-write by external app; wait one poll cycle
+                    payload = None
+                if payload is not None:
+                    if not isinstance(payload, dict):
+                        raise RuntimeError(f"External handoff '{task_id}' DONE.json must be a JSON object.")
+                    if "task_id" in payload and str(payload["task_id"]) != task_id:
+                        raise RuntimeError(
+                            f"External handoff '{task_id}' DONE.json task_id mismatch: got '{payload['task_id']}'."
+                        )
+                    st = str(payload.get("status", "")).lower().strip()
+                    if st == "failed":
+                        raise RuntimeError(f"External handoff '{task_id}' reported failure: {payload.get('error', payload)}")
+                    if st != "done":
+                        raise RuntimeError(
+                            f"External handoff '{task_id}' DONE.json has invalid status '{st}'; expected 'done' or 'failed'."
+                        )
+                    reported = [str(p) for p in payload.get("output_files", [])]
+                    required_paths = list(dict.fromkeys(expected_artifacts + reported))
+                    missing = [
+                        p for p in required_paths
+                        if not Path(p).exists() or (Path(p).is_file() and Path(p).stat().st_size == 0)
+                    ]
+                    if missing:
+                        with open(log_path, "a", encoding="utf-8") as fh:
+                            fh.write(f"[{utc_now_iso()}] DONE.json present but waiting for expected/reported outputs: {missing}\n")
+                    else:
+                        all_outs = [str(done_path)] + [p for p in required_paths if p != str(done_path)]
+                        with open(log_path, "a", encoding="utf-8") as fh:
+                            fh.write(f"[{utc_now_iso()}] External handoff completed: {all_outs}\n")
+                        self.update_task(
+                            task_id,
+                            status="done",
+                            ended_at=utc_now_iso(),
+                            last_error=None,
+                            output_files=all_outs,
+                        )
+                        return
+            if not self._sleep_interruptible(poll_sec, task_id):
+                return
+
+    def execute_task(self, task: Dict[str, Any]) -> bool:
+        if self._is_cancelling():
+            return False
+        task_id = task["task_id"]
+        tstate = self.state["tasks"][task_id]
+
+        # Skip verified done steps on resume
+        if tstate.get("status") == "done" and self._task_outputs_valid(task):
+            self.log(f"[{task_id}] Already done with verified outputs on disk; skipping.")
+            return True
+
+        self.log(f"[{task_id}] Starting (stage={task['stage']}, backend={task['backend']}).")
+        self.update_task(
+            task_id,
+            status="running",
+            started_at=tstate.get("started_at") or utc_now_iso(),
+            ended_at=None,
+            last_error=None,
+        )
+        try:
+            backend = task["backend"]
+            if backend in ("agy", "claude_cli"):
+                self._run_llm_backend(task, backend)
+            elif backend == "shell":
+                self._run_shell_backend(task)
+            elif backend == "external_handoff":
+                self._run_external_handoff(task)
+            else:
+                raise ValueError(f"Unknown backend: {backend}")
+
+            if self.stop_event.is_set():
+                return False
+            self.log(f"[{task_id}] Completed successfully.")
+            return True
+        except Exception as exc:
+            err_str = str(exc)
+            self.log(f"[{task_id}] FAILED: {err_str}")
+            self.update_task(task_id, status="failed", pid=None, ended_at=utc_now_iso(), last_error=err_str)
+            return False
+
+    def _run_stage_dag(self, stage_name: str, tasks: List[Dict[str, Any]], max_workers: int) -> bool:
+        """Execute tasks within a stage respecting optional intra-stage depends_on."""
+        if not tasks:
+            return True
+
+        remaining = {t["task_id"]: t for t in tasks}
+        completed_ok: set[str] = set()
+        failed_ids: set[str] = set()
+
+        # Identify tasks that must run, then propagate dirty status to same-stage dependents
+        dirty_ids: set[str] = set()
+        for tid, t in remaining.items():
+            if not (self.state["tasks"][tid].get("status") == "done" and self._task_outputs_valid(t)):
+                dirty_ids.add(tid)
+
+        changed = True
+        while changed:
+            changed = False
+            for tid, t in remaining.items():
+                if tid in dirty_ids:
+                    continue
+                intra_deps = [
+                    d for d in t.get("depends_on", [])
+                    if d in self.state["tasks"] and self.state["tasks"][d]["stage"] == stage_name
+                ]
+                if any(d in dirty_ids for d in intra_deps):
+                    dirty_ids.add(tid)
+                    changed = True
+
+        if dirty_ids:
+            with self.lock:
+                for tid in dirty_ids:
+                    ts = self.state["tasks"][tid]
+                    if ts.get("status") == "done":
+                        ts["status"] = "pending"
+                        ts["ended_at"] = None
+                        ts["last_error"] = None
+                        ts["output_files"] = []
+                        if remaining[tid]["backend"] == "external_handoff":
+                            _archive_file(self.run_dir / stage_name / f"{tid}_DONE.json", self.run_dir / stage_name)
+            self.save_state()
+
+        # Pre-check already-done tasks (excluding dirty tasks and their dependents)
+        self._last_stage_ran_any = False
+        for tid, t in list(remaining.items()):
+            if tid not in dirty_ids and self.state["tasks"][tid].get("status") == "done" and self._task_outputs_valid(t):
+                self.log(f"[{tid}] Verified checkpoint on disk; skipping.")
+                completed_ok.add(tid)
+                del remaining[tid]
+
+        if remaining:
+            self._last_stage_ran_any = True
+            # Persist downstream invalidation immediately so a crash/kill after this stage still forces downstream reruns
+            if stage_name in STAGES_ORDER:
+                downstream = list(STAGES_ORDER[STAGES_ORDER.index(stage_name) + 1 :])
+                if downstream:
+                    with self.lock:
+                        cur_inv = list(self.state.get("invalidate_stages") or [])
+                        for ds in downstream:
+                            if ds not in cur_inv:
+                                cur_inv.append(ds)
+                        self.state["invalidate_stages"] = cur_inv
+                    self.save_state()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+            in_flight: Dict[concurrent.futures.Future, str] = {}
+
+            while (remaining or in_flight) and not self._is_cancelling():
+                # Submit ready tasks (re-checking cancel flag before every single submission)
+                for tid in list(remaining.keys()):
+                    if self._is_cancelling():
+                        break
+                    deps = remaining[tid].get("depends_on", [])
+                    # Dependencies from earlier stages are already satisfied; check intra-stage deps
+                    intra_deps = [d for d in deps if d in self.state["tasks"] and self.state["tasks"][d]["stage"] == stage_name]
+                    if any(d in failed_ids for d in intra_deps):
+                        self.update_task(tid, status="failed", last_error=f"Upstream dependency failed: {intra_deps}")
+                        failed_ids.add(tid)
+                        del remaining[tid]
+                        continue
+                    if all(d in completed_ok for d in intra_deps):
+                        t = remaining.pop(tid)
+                        fut = pool.submit(self.execute_task, t)
+                        in_flight[fut] = tid
+
+                if not in_flight:
+                    if remaining:
+                        # Deadlock / cyclic dependency
+                        for tid in list(remaining.keys()):
+                            self.update_task(tid, status="failed", last_error="Unresolvable depends_on cycle in stage.")
+                            failed_ids.add(tid)
+                        break
+                    break
+
+                done_futs, _ = concurrent.futures.wait(
+                    in_flight.keys(), timeout=2.0, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for fut in done_futs:
+                    tid = in_flight.pop(fut)
+                    ok = False
+                    try:
+                        ok = fut.result()
+                    except Exception as exc:
+                        self.log(f"[{tid}] Unhandled worker exception: {exc}")
+                        self.update_task(tid, status="failed", last_error=str(exc))
+                    if ok:
+                        completed_ok.add(tid)
+                    else:
+                        failed_ids.add(tid)
+
+        return (len(failed_ids) == 0) and (not self.stop_event.is_set())
+
+    def _aggregate_qc_summary(self) -> None:
+        """Aggregate Stage 3 QC JSON verdicts into 03_qc/qc_summary.json."""
+        qc_tasks = self.spec["stages"].get("03_qc", [])
+        counts = {"supported": 0, "needs_rewording": 0, "unsupported": 0}
+        audits = []
+        blocking: List[Dict[str, str]] = []
+        covered_sci_ids: set[str] = set()
+
+        def _collect_audited_ids(val: Any) -> None:
+            if isinstance(val, str) and val.strip():
+                covered_sci_ids.add(val.strip())
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, str) and item.strip():
+                        covered_sci_ids.add(item.strip())
+
+        for t in qc_tasks:
+            tid = t["task_id"]
+            claims_seen = 0
+            outs = self.state["tasks"][tid].get("output_files", [])
+            for p_str in outs:
+                p = Path(p_str)
+                if p.name.endswith("_DONE.json"):
+                    continue
+                if p.suffix.lower() == ".json" and p.exists():
+                    try:
+                        data = _unwrap_qc_json(read_json(p))
+                        if not isinstance(data, dict):
+                            raise ValueError("QC JSON root is not an object")
+                        _collect_audited_ids(data.get("audited_task"))
+                        _collect_audited_ids(data.get("audited_tasks"))
+                        claims = data.get("claims")
+                        overall = str(data.get("overall_status", "unknown")).lower().strip()
+                        task_counts = {"supported": 0, "needs_rewording": 0, "unsupported": 0}
+                        if overall != "pass":
+                            blocking.append({
+                                "task_id": tid,
+                                "reason": f"overall_status={overall} ({p.name})",
+                                "claim": "",
+                            })
+                        if isinstance(claims, list) and len(claims) > 0:
+                            for c in claims:
+                                claims_seen += 1
+                                c = c if isinstance(c, dict) else {}
+                                _collect_audited_ids(c.get("audited_task"))
+                                _collect_audited_ids(c.get("task_id"))
+                                v = str(c.get("verdict", "")).lower().strip()
+                                if v in counts:
+                                    counts[v] += 1
+                                    task_counts[v] += 1
+                                if v != "supported":
+                                    blocking.append({
+                                        "task_id": tid,
+                                        "reason": f"verdict={v or 'missing'}",
+                                        "claim": str(c.get("claim", "")),
+                                    })
+                        else:
+                            blocking.append({
+                                "task_id": tid,
+                                "reason": f"no audited claims in {p.name}",
+                                "claim": "",
+                            })
+                        audits.append({
+                            "task_id": tid,
+                            "file": str(p),
+                            "overall_status": overall,
+                            "counts": task_counts,
+                        })
+                    except Exception:
+                        audits.append({"task_id": tid, "file": str(p), "overall_status": "unparsed"})
+                        blocking.append({
+                            "task_id": tid,
+                            "reason": f"unreadable QC file {p.name}",
+                            "claim": "",
+                        })
+            if claims_seen == 0 and not any(b["task_id"] == tid for b in blocking):
+                blocking.append({"task_id": tid, "reason": "no audited claims found", "claim": ""})
+
+        # Ensure every Stage 2 scientist task was explicitly covered by at least one QC audit
+        sci_tasks = self.spec["stages"].get("02_scientists", [])
+        if sci_tasks and self.spec.get("require_qc_coverage", True):
+            for st_task in sci_tasks:
+                sid = st_task["task_id"]
+                if sid not in covered_sci_ids:
+                    blocking.append({
+                        "task_id": "03_qc",
+                        "reason": f"missing QC audit coverage for Stage 2 task '{sid}'",
+                        "claim": "",
+                    })
+
+        summary = {
+            "job_id": self.state["job_id"],
+            "generated_at": utc_now_iso(),
+            "totals": counts,
+            "audits": audits,
+            "blocking": blocking,
+        }
+        atomic_write_json(self.run_dir / "03_qc" / "qc_summary.json", summary)
+        with self.lock:
+            self.state["qc_summary"] = summary
+            if not blocking:
+                self.state.pop("qc_override", None)
+        self.save_state()
+
+    def _qc_gate_blocks(self) -> bool:
+        """Stop before Stage 4 unless every audited claim is supported or a person accepted the QC result."""
+        blocking = self.state.get("qc_summary", {}).get("blocking", [])
+        if not blocking:
+            return False
+        override = self.state.get("qc_override")
+        if override and override.get("accepted") == blocking:
+            self.log(f"QC STOP overridden by a person: {override['reason']} ({len(blocking)} unresolved issue(s)).")
+            return False
+        with self.lock:
+            self.state["status"] = "qc_blocked"
+            self.state["orchestrator_pid"] = None
+        self.save_state()
+        self.log(f"QC STOP: {len(blocking)} unresolved issue(s); Stage 4 was not started.")
+        for b in blocking:
+            self.log(f"  - [{b['task_id']}] {b['reason']} {b['claim']}")
+        self.log(
+            f"Correct and re-audit, then run `lab-orchestrator resume {self.state['job_id']}`, "
+            f"or accept with `lab-orchestrator resume {self.state['job_id']} --accept-qc \"reason\"`."
+        )
+        return True
+
+    def run(self) -> int:
+        signal.signal(signal.SIGTERM, self._handle_signal)
+        signal.signal(signal.SIGINT, self._handle_signal)
+
+        with self.lock:
+            self.state["orchestrator_pid"] = os.getpid()
+            self.state["orchestrator_pid_starttime"] = _get_pid_starttime(os.getpid())
+            self.state["orchestrator_boot_id"] = _get_boot_id()
+            self.state["status"] = "running"
+        self.save_state()
+        self.log(f"=== Campaign '{self.spec['campaign_name']}' ({self.state['job_id']}) {'RESUMED' if self.resume else 'STARTED'} (PID={os.getpid()}) ===")
+
+        try:
+            upstream_changed = False
+            for stage_name in STAGES_ORDER:
+                tasks = self.spec["stages"].get(stage_name, [])
+                with self.lock:
+                    self.state["current_stage"] = stage_name
+                self.save_state()
+
+                if not tasks:
+                    self.log(f"Stage {stage_name}: no tasks configured; advancing.")
+                    continue
+
+                # If an upstream stage re-executed (now or before an earlier crash), invalidate this stage and archive stale artifacts
+                pending_inv = list(self.state.get("invalidate_stages") or [])
+                if upstream_changed or stage_name in pending_inv:
+                    self.log(f"Upstream stage re-executed; invalidating Stage {stage_name} checkpoints.")
+                    stage_dir = self.run_dir / stage_name
+                    with self.lock:
+                        for t in tasks:
+                            ts = self.state["tasks"][t["task_id"]]
+                            ts["status"] = "pending"
+                            ts["ended_at"] = None
+                            ts["last_error"] = None
+                            ts["output_files"] = []
+                        if stage_name == "03_qc":
+                            self.state.pop("qc_override", None)
+                        if stage_name in pending_inv:
+                            self.state["invalidate_stages"] = [s for s in pending_inv if s != stage_name]
+                    self.save_state()
+                    if self.resume:
+                        for t in tasks:
+                            _archive_file(stage_dir / f"{t['task_id']}_DONE.json", stage_dir)
+                            if stage_name == "03_qc":
+                                for p in self.expected_output_paths(t):
+                                    try:
+                                        p.resolve().relative_to(stage_dir.resolve())
+                                        _archive_file(p, stage_dir)
+                                    except ValueError:
+                                        pass
+
+                if stage_name == "02_scientists":
+                    workers = self.spec.get("max_parallel_scientists", 4)
+                elif stage_name == "03_qc":
+                    workers = self.spec.get("max_parallel_qc", 2)
+                else:
+                    workers = 1
+
+                # Snapshot 03_qc/ recursively before Stage 1 or Stage 2 so any verdict/DONE file planted is archived
+                qc_pre_snap: Dict[Path, Tuple[int, int]] = {}
+                qc_dir = self.run_dir / "03_qc"
+                if stage_name in ("01_plan", "02_scientists") and qc_dir.exists():
+                    for p in qc_dir.rglob("*"):
+                        if p.is_file() and ".stale" not in p.parts:
+                            st_p = p.stat()
+                            qc_pre_snap[p.resolve()] = (st_p.st_mtime_ns, st_p.st_size)
+
+                self.log(f"--- Entering Stage {stage_name} ({len(tasks)} task(s), max_workers={workers}) ---")
+                ok = self._run_stage_dag(stage_name, tasks, max_workers=workers)
+                if stage_name in ("01_plan", "02_scientists") and qc_dir.exists():
+                    for p in list(qc_dir.rglob("*")):
+                        if p.is_file() and ".stale" not in p.parts:
+                            st_p = p.stat()
+                            sig = (st_p.st_mtime_ns, st_p.st_size)
+                            if qc_pre_snap.get(p.resolve()) != sig:
+                                archived = _archive_file(p, qc_dir)
+                                if archived is not None:
+                                    self.log(f"Archived file planted into 03_qc/ during {stage_name}: {p.name} -> {archived.name}")
+                if getattr(self, "_last_stage_ran_any", False):
+                    upstream_changed = True
+                if stage_name == "03_qc":
+                    self._aggregate_qc_summary()
+
+                if self._is_cancelling():
+                    with self.lock:
+                        self.state["status"] = "cancelled"
+                        self.state["orchestrator_pid"] = None
+                        self.state["orchestrator_pid_starttime"] = None
+                        for t in self.state["tasks"].values():
+                            if t["status"] in ("running", "waiting_retry", "awaiting_external"):
+                                t["status"] = "cancelled"
+                                t["pid"] = None
+                                t["pgid"] = None
+                                t["pid_starttime"] = None
+                                t["boot_id"] = None
+                                t["proc_token"] = None
+                    self.save_state()
+                    self.log("Campaign cancelled cleanly.")
+                    return 130
+
+                if ok and stage_name == "03_qc" and self._qc_gate_blocks():
+                    return 3
+
+                if not ok:
+                    with self.lock:
+                        self.state["status"] = "failed"
+                        self.state["orchestrator_pid"] = None
+                        self.state["orchestrator_pid_starttime"] = None
+                    self.save_state()
+                    self.log(f"Stage {stage_name} failed; stopping campaign. Inspect logs and run `lab-orchestrator resume {self.state['job_id']}` after fixing.")
+                    return 1
+
+            with self.lock:
+                self.state["status"] = "done"
+                self.state["current_stage"] = "completed"
+                self.state["orchestrator_pid"] = None
+                self.state["orchestrator_pid_starttime"] = None
+            self.save_state()
+            self.log(f"=== Campaign '{self.spec['campaign_name']}' ({self.state['job_id']}) COMPLETED SUCCESSFULLY ===")
+            return 0
+        except Exception as exc:
+            tb = traceback.format_exc()
+            self.log(f"FATAL orchestrator exception: {exc}\n{tb}")
+            try:
+                with self.lock:
+                    self.state["status"] = "failed"
+                    self.state["orchestrator_pid"] = None
+                    self.state["orchestrator_pid_starttime"] = None
+                    self.state["last_error"] = str(exc)
+                self.save_state()
+            except Exception:
+                pass
+            return 1
+
+
+# ------------------------------------------------------------------------------
+# CLI Subcommands
+# ------------------------------------------------------------------------------
+
+_SENSITIVE_ENV_TOKENS = ("KEY", "SECRET", "TOKEN", "PASS", "AUTH", "CRED", "COOKIE", "PRIVATE")
+_SKIP_TMUX_ENV_KEYS = {"TMUX", "TMUX_PANE", "_", "SHLVL", "PWD", "OLDPWD", "LAB_ORCH_ALLOW_PARTNER_MODELS"}
+
+
+def _is_safe_tmux_env(key: str) -> bool:
+    if not key or key in _SKIP_TMUX_ENV_KEYS:
+        return False
+    up = key.upper()
+    return not any(tok in up for tok in _SENSITIVE_ENV_TOKENS)
+
+
+def spawn_tmux_runner(run_dir: Path, job_id: str, resume: bool = False) -> str:
+    if not shutil.which("tmux"):
+        raise RuntimeError(
+            "`tmux` is not installed or not on PATH. Install tmux (e.g. `sudo apt install tmux` or `brew install tmux`) before running detached campaigns."
+        )
+    session_name = f"lab_{job_id}"
+    if tmux_session_exists(session_name):
+        raise RuntimeError(f"tmux session '{session_name}' is already running.")
+
+    py_exe = sys.executable or "/usr/bin/python3"
+    # Explicitly enforce submit-time LAB_ORCH_ALLOW_PARTNER_MODELS so a pre-existing tmux server cannot leak it
+    env_args: List[str] = ["env"]
+    if os.environ.get("LAB_ORCH_ALLOW_PARTNER_MODELS") == "1":
+        env_args.append("LAB_ORCH_ALLOW_PARTNER_MODELS=1")
+    else:
+        env_args += ["-u", "LAB_ORCH_ALLOW_PARTNER_MODELS"]
+    for k in ("PYTHONPATH", "LAB_ORCH_HOME"):
+        if k in os.environ:
+            env_args.append(f"{k}={os.environ[k]}")
+
+    cmd_parts = env_args + [py_exe, "-m", "lab_orchestrator", "_run", "--run-dir", str(run_dir)]
+    if resume:
+        cmd_parts.append("--resume")
+    inner_cmd = " ".join(shlex.quote(p) for p in cmd_parts)
+
+    # Pass non-secret submit-time env vars to tmux via -e (never writing secrets to disk)
+    tmux_env_flags: List[str] = []
+    skipped_sensitive: List[str] = []
+    for k, v in os.environ.items():
+        if k in _SKIP_TMUX_ENV_KEYS:
+            continue
+        if not _is_safe_tmux_env(k):
+            skipped_sensitive.append(k)
+            continue
+        if "\x00" not in v and "\n" not in v and len(v) < 4096:
+            tmux_env_flags += ["-e", f"{k}={v}"]
+    if skipped_sensitive:
+        print(
+            f"WARNING: Sensitive environment variable(s) not forwarded via tmux -e: {', '.join(sorted(skipped_sensitive))}. "
+            "Configure them in the workstation environment (not in spec.json) if a task requires them.",
+            file=sys.stderr,
+        )
+
+    res = subprocess.run(
+        ["tmux", "new-session", "-d", "-c", str(run_dir), *tmux_env_flags, "-s", session_name, inner_cmd],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 and tmux_env_flags:
+        # Fallback for older tmux (<3.2) without -e support
+        res = subprocess.run(
+            ["tmux", "new-session", "-d", "-c", str(run_dir), "-s", session_name, inner_cmd],
+            capture_output=True,
+            text=True,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to launch tmux session '{session_name}': {res.stderr.strip()}")
+    return session_name
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    if not shutil.which("tmux"):
+        raise RuntimeError(
+            "`tmux` is not installed or not on PATH. Install tmux (e.g. `sudo apt install tmux` or `brew install tmux`) before running detached campaigns."
+        )
+    spec_path = Path(args.spec).expanduser().resolve()
+    if not spec_path.exists():
+        print(f"ERROR: spec file not found: {spec_path}", file=sys.stderr)
+        return 1
+
+    raw_spec = read_json(spec_path)
+    spec = normalize_spec(raw_spec)
+
+    if args.job_id:
+        job_id = re.sub(r"[^A-Za-z0-9_-]", "_", args.job_id)
+    else:
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", spec["campaign_name"]).strip("_").lower()[:24] or "job"
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+        job_id = f"{slug}_{stamp}_{uuid.uuid4().hex[:4]}"
+
+    project_dir = Path(spec["project_dir"])
+    run_dir = project_dir / "_orchestration" / job_id
+    if run_dir.exists():
+        print(f"ERROR: run directory already exists: {run_dir}", file=sys.stderr)
+        return 1
+
+    for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+        (run_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    tmux_session = f"lab_{job_id}"
+    atomic_write_json(run_dir / "spec.json", spec)
+    init_state = make_initial_state(spec, job_id, run_dir, tmux_session)
+    atomic_write_json(run_dir / "state.json", init_state)
+    register_job(job_id, project_dir, run_dir, tmux_session, spec["campaign_name"])
+
+    spawn_tmux_runner(run_dir, job_id, resume=False)
+
+    print(f"Submitted campaign: {spec['campaign_name']}")
+    print(f"  job_id:       {job_id}")
+    print(f"  run_dir:      {run_dir}")
+    print(f"  tmux_session: {tmux_session}")
+    print(f"  attach:       tmux attach -t {tmux_session}")
+    print(f"  status:       lab-orchestrator status {job_id}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    run_dir = locate_run_dir(args.job_id, args.project_dir)
+    state = read_json(run_dir / "state.json")
+    tmux_alive = tmux_session_exists(state["tmux_session"])
+    orch_pid = state.get("orchestrator_pid")
+    orch_alive = is_pid_alive(orch_pid)
+    telemetry = get_system_telemetry()
+
+    # Identify active or most recently modified log file
+    tasks = list(state["tasks"].values())
+    active_task = next((t for t in tasks if t["status"] in ("running", "waiting_retry", "awaiting_external")), None)
+    if active_task:
+        tail_target = Path(active_task["log_file"])
+    else:
+        existing_logs = [Path(t["log_file"]) for t in tasks if Path(t["log_file"]).exists()]
+        tail_target = max(existing_logs, key=lambda p: p.stat().st_mtime) if existing_logs else (run_dir / "logs" / "_orchestrator.log")
+    recent_lines = tail_lines(tail_target, args.tail)
+
+    if args.json:
+        out = {
+            "state": state,
+            "tmux_alive": tmux_alive,
+            "orchestrator_pid_alive": orch_alive,
+            "heartbeat_age": human_age(state.get("heartbeat_at")),
+            "telemetry": telemetry,
+            "tail_file": str(tail_target),
+            "tail_lines": recent_lines,
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+
+    done_cnt = sum(1 for t in tasks if t["status"] == "done")
+    print(f"Campaign: {state['campaign_name']}  |  Job ID: {state['job_id']}")
+    print(f"Status:   {state['status']}  |  Stage: {state.get('current_stage') or '-'}  |  Progress: {done_cnt}/{len(tasks)} tasks done")
+    print(f"Session:  tmux={state['tmux_session']} ({'ALIVE' if tmux_alive else 'STOPPED'})  |  PID={orch_pid or '-'} ({'ALIVE' if orch_alive else 'DEAD'})  |  Heartbeat age: {human_age(state.get('heartbeat_at'))}")
+    print(f"System:   CPU load: {telemetry['cpu_loadavg']}  |  RAM: {telemetry['ram']}")
+    print(f"GPU:      {telemetry['gpu']}")
+    if state.get("status") == "qc_blocked":
+        blocking = state.get("qc_summary", {}).get("blocking", [])
+        print(f"QC STOP:  {len(blocking)} unresolved issue(s); Stage 4 not started")
+        for b in blocking:
+            print(f"    - [{b['task_id']}] {b['reason']} {b['claim']}")
+    if state.get("qc_override"):
+        print(f"QC override: {state['qc_override']['reason']} ({state['qc_override']['accepted_at']})")
+    print("-" * 106)
+    print(f"{'STAGE':<14} {'TASK_ID':<24} {'BACKEND':<16} {'STATUS':<18} {'PID':<8} {'RETRY':<6} {'HB_AGE':<8} {'DUR'}")
+    print("-" * 106)
+    for t in tasks:
+        print(
+            f"{t['stage']:<14} {t['task_id']:<24} {t['backend']:<16} {t['status']:<18} "
+            f"{str(t.get('pid') or '-'):<8} {t.get('retries', 0):<6} "
+            f"{human_age(t.get('heartbeat_at')):<8} {human_duration(t.get('started_at'), t.get('ended_at'))}"
+        )
+        if t.get("last_error"):
+            print(f"    last_error: {t['last_error']}")
+    print("-" * 106)
+    print(f"Last {len(recent_lines)} lines of {tail_target.name}:")
+    for ln in recent_lines:
+        print(f"  {ln}")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    run_dir = locate_run_dir(args.job_id, args.project_dir)
+    state = read_json(run_dir / "state.json")
+    session_name = state["tmux_session"]
+    if getattr(args, "accept_qc", None) is not None:
+        if not args.accept_qc.strip() or state.get("status") != "qc_blocked":
+            print(
+                "ERROR: --accept-qc needs a written reason and a campaign that is stopped at QC (qc_blocked).",
+                file=sys.stderr,
+            )
+            return 1
+        state["qc_override"] = {
+            "reason": args.accept_qc.strip(),
+            "accepted_at": utc_now_iso(),
+            "accepted": state.get("qc_summary", {}).get("blocking", []),
+        }
+    if tmux_session_exists(session_name):
+        if not args.force:
+            print(f"Campaign '{args.job_id}' is already running in tmux session '{session_name}'. Use `status` or pass --force.", file=sys.stderr)
+            return 1
+        subprocess.run(
+            ["tmux", "kill-session", "-t", _tmux_target(session_name)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    # Clear any leftover cancel sentinel from an earlier cancellation
+    cancel_flag = run_dir / ".cancelling"
+    if cancel_flag.exists():
+        try:
+            cancel_flag.unlink()
+        except OSError:
+            pass
+
+    # Always clean up any orphaned worker and orchestrator process groups
+    for t in state["tasks"].values():
+        _terminate_verified_pgid(
+            t.get("pid"),
+            t.get("pid_starttime"),
+            pgid=t.get("pgid"),
+            expected_boot_id=t.get("boot_id"),
+            proc_token=t.get("proc_token"),
+        )
+        # Restore any stashed non-03_qc outputs left in .stale/ by an abrupt mid-task crash
+        if t.get("stage") != "03_qc" and isinstance(t.get("stashed_outputs"), dict):
+            for orig_s, arch_s in t["stashed_outputs"].items():
+                orig_p, arch_p = Path(orig_s), Path(arch_s)
+                if not orig_p.exists() and arch_p.exists():
+                    try:
+                        orig_p.parent.mkdir(parents=True, exist_ok=True)
+                        arch_p.replace(orig_p)
+                    except OSError:
+                        pass
+            t["stashed_outputs"] = {}
+    _terminate_verified_pgid(
+        state.get("orchestrator_pid"),
+        state.get("orchestrator_pid_starttime"),
+        expected_boot_id=state.get("orchestrator_boot_id"),
+    )
+
+    # Reset interrupted/failed/cancelled tasks back to pending while keeping verified 'done' tasks intact
+    for t in state["tasks"].values():
+        if t["status"] in ("running", "waiting_retry", "awaiting_external", "failed", "cancelled"):
+            t["status"] = "pending"
+            t["pid"] = None
+            t["pgid"] = None
+            t["pid_starttime"] = None
+            t["boot_id"] = None
+            t["proc_token"] = None
+            t["last_error"] = None
+    state["status"] = "pending"
+    state["orchestrator_pid"] = None
+    state["orchestrator_pid_starttime"] = None
+    state["updated_at"] = utc_now_iso()
+    atomic_write_json(run_dir / "state.json", state)
+
+    spawn_tmux_runner(run_dir, args.job_id, resume=True)
+    print(f"Resumed campaign '{args.job_id}' in detached tmux session '{session_name}'.")
+    print(f"  attach: tmux attach -t {session_name}")
+    print(f"  status: lab-orchestrator status {args.job_id}")
+    return 0
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    run_dir = locate_run_dir(args.job_id, args.project_dir)
+    state = read_json(run_dir / "state.json")
+    qc_summary_path = run_dir / "03_qc" / "qc_summary.json"
+    qc_summary = read_json(qc_summary_path) if qc_summary_path.exists() else state.get("qc_summary")
+
+    final_files = sorted(str(p) for p in (run_dir / "04_final").rglob("*") if p.is_file())
+    stage_outputs = {}
+    for st in STAGES_ORDER:
+        stage_outputs[st] = sorted(str(p) for p in (run_dir / st).rglob("*") if p.is_file())
+
+    if args.json:
+        print(json.dumps({
+            "job_id": state["job_id"],
+            "campaign_name": state["campaign_name"],
+            "status": state["status"],
+            "approved": state.get("status") == "done",
+            "qc_summary": qc_summary,
+            "final_deliverables": final_files if state.get("status") == "done" else [],
+            "unapproved_final_files": [] if state.get("status") == "done" else final_files,
+            "stage_outputs": stage_outputs,
+        }, indent=2))
+        return 0
+
+    print(f"Campaign: {state['campaign_name']}  |  Job ID: {state['job_id']}  |  Status: {state['status']}")
+    print(f"Run Dir:  {run_dir}")
+    print("\n=== Stage 3 QC Summary ===")
+    if qc_summary:
+        totals = qc_summary.get("totals", {})
+        print(
+            f"  supported={totals.get('supported', 0)}  "
+            f"needs_rewording={totals.get('needs_rewording', 0)}  "
+            f"unsupported={totals.get('unsupported', 0)}"
+        )
+        for a in qc_summary.get("audits", []):
+            print(f"  - {a.get('task_id')}: overall={a.get('overall_status')} counts={a.get('counts')} ({a.get('file')})")
+    else:
+        print("  (No QC summary generated yet.)")
+
+    if state.get("qc_override"):
+        print(f"  WARNING: QC stop was overridden: {state['qc_override']['reason']}")
+    if state.get("status") == "done":
+        print("\n=== Stage 4 Approved Final Deliverables (04_final/) ===")
+    else:
+        print(f"\n=== Stage 4 Files in 04_final/ (NOT APPROVED: status={state.get('status')}) ===")
+    if final_files:
+        for f in final_files:
+            print(f"  - {f}")
+    else:
+        print("  (No files in 04_final/ yet.)")
+
+    print("\n=== All Stage Artifacts ===")
+    for st in STAGES_ORDER:
+        print(f"  [{st}] {len(stage_outputs[st])} file(s)")
+        for f in stage_outputs[st]:
+            print(f"    - {f}")
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    run_dir = locate_run_dir(args.job_id, args.project_dir)
+    state = read_json(run_dir / "state.json")
+    session_name = state["tmux_session"]
+    tmux_alive = tmux_session_exists(session_name)
+
+    if state.get("status") == "done" and not tmux_alive:
+        print(f"Campaign '{args.job_id}' is already done; nothing to cancel.", file=sys.stderr)
+        return 1
+
+    active_tids = {
+        tid
+        for tid, t in state["tasks"].items()
+        if t["status"] in ("pending", "running", "waiting_retry", "awaiting_external")
+    }
+
+    cancel_flag = run_dir / ".cancelling"
+    try:
+        # Signal runner immediately via sentinel file + non-blocking SIGTERM so no queued tasks start
+        atomic_write_text(cancel_flag, utc_now_iso() + "\n")
+        orch_pid = state.get("orchestrator_pid")
+        orch_start = state.get("orchestrator_pid_starttime")
+        orch_boot = state.get("orchestrator_boot_id")
+        cur_boot = _get_boot_id()
+        if orch_pid and is_pid_alive(orch_pid):
+            boot_ok = (not cur_boot) or (not orch_boot) or (orch_boot == cur_boot)
+            start_ok = (not Path("/proc").is_dir()) or (bool(orch_start) and _get_pid_starttime(orch_pid) == orch_start)
+            if boot_ok and start_ok:
+                try:
+                    os.kill(orch_pid, signal.SIGTERM)
+                except Exception:
+                    pass
+
+        # Terminate verified worker process groups (with boot_id + proc_token guard), then orchestrator, then tmux
+        for t in state["tasks"].values():
+            _terminate_verified_pgid(
+                t.get("pid"),
+                t.get("pid_starttime"),
+                pgid=t.get("pgid"),
+                expected_boot_id=t.get("boot_id"),
+                proc_token=t.get("proc_token"),
+            )
+        _terminate_verified_pgid(orch_pid, orch_start, expected_boot_id=orch_boot)
+
+        if tmux_session_exists(session_name):
+            subprocess.run(
+                ["tmux", "kill-session", "-t", _tmux_target(session_name)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        # Re-read state after processes have exited so we never lose final worker updates or race with runner exit
+        state = read_json(run_dir / "state.json")
+        now = utc_now_iso()
+        state["status"] = "cancelled"
+        state["orchestrator_pid"] = None
+        state["orchestrator_pid_starttime"] = None
+        state["orchestrator_boot_id"] = None
+        state["updated_at"] = now
+        state["heartbeat_at"] = now
+        for tid, t in state["tasks"].items():
+            if t.get("stage") != "03_qc" and isinstance(t.get("stashed_outputs"), dict):
+                for orig_s, arch_s in t["stashed_outputs"].items():
+                    orig_p, arch_p = Path(orig_s), Path(arch_s)
+                    if not orig_p.exists() and arch_p.exists():
+                        try:
+                            orig_p.parent.mkdir(parents=True, exist_ok=True)
+                            arch_p.replace(orig_p)
+                        except OSError:
+                            pass
+                t["stashed_outputs"] = {}
+            if tid in active_tids or t["status"] in ("pending", "running", "waiting_retry", "awaiting_external"):
+                t["status"] = "cancelled"
+                t["pid"] = None
+                t["pgid"] = None
+                t["pid_starttime"] = None
+                t["boot_id"] = None
+                t["proc_token"] = None
+                t["ended_at"] = now
+        atomic_write_json(run_dir / "state.json", state)
+    finally:
+        if cancel_flag.exists():
+            try:
+                cancel_flag.unlink()
+            except OSError:
+                pass
+
+    print(f"Cancelled campaign '{args.job_id}' (tmux session '{session_name}' terminated; state marked cancelled).")
+    return 0
+
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    idx = load_jobs_index()
+    if not idx:
+        print("No campaigns registered yet.")
+        return 0
+    print(f"{'JOB_ID':<38} {'STATUS':<12} {'TMUX':<8} {'STAGE':<14} {'PROJECT_DIR'}")
+    print("-" * 110)
+    for job_id, meta in sorted(idx.items(), key=lambda kv: kv[1].get("registered_at", ""), reverse=True):
+        run_dir = Path(meta["run_dir"])
+        st_path = run_dir / "state.json"
+        if st_path.exists():
+            st = read_json(st_path)
+            status = st.get("status", "?")
+            stage = st.get("current_stage") or "-"
+        else:
+            status = "missing"
+            stage = "-"
+        alive = "ALIVE" if tmux_session_exists(meta["tmux_session"]) else "stopped"
+        print(f"{job_id:<38} {status:<12} {alive:<8} {stage:<14} {meta['project_dir']}")
+    return 0
+
+
+def cmd_internal_run(args: argparse.Namespace) -> int:
+    runner = CampaignRunner(Path(args.run_dir).resolve(), resume=args.resume)
+    return runner.run()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="lab-orchestrator",
+        description="Zero-timeout, multi-week 4-tier scientific multi-agent orchestrator.",
+    )
+    sub = p.add_subparsers(
+        dest="subcommand",
+        required=True,
+        metavar="{submit,status,resume,collect,cancel,list}",
+    )
+
+    p_sub = sub.add_parser("submit", help="Submit a new campaign spec in a detached tmux session.")
+    p_sub.add_argument("spec", help="Path to campaign spec.json")
+    p_sub.add_argument("--job-id", help="Optional custom job ID")
+    p_sub.set_defaults(func=cmd_submit)
+
+    p_st = sub.add_parser("status", help="Instant (<1s) status report for a campaign.")
+    p_st.add_argument("job_id", help="Campaign job_id")
+    p_st.add_argument("--project-dir", help="Optional project directory override")
+    p_st.add_argument("--tail", type=int, default=15, help="Number of log lines to display (default: 15)")
+    p_st.add_argument("--json", action="store_true", help="Print status as JSON")
+    p_st.set_defaults(func=cmd_status)
+
+    p_res = sub.add_parser("resume", help="Resume a stopped/failed campaign from its last verified checkpoint.")
+    p_res.add_argument("job_id", help="Campaign job_id")
+    p_res.add_argument("--project-dir", help="Optional project directory override")
+    p_res.add_argument(
+        "--accept-qc",
+        metavar="REASON",
+        help="Continue past a QC stop; the reason and unresolved claims are recorded. For a person to decide, not a model.",
+    )
+    p_res.add_argument("--force", action="store_true", help="Kill existing tmux session if running and restart")
+    p_res.set_defaults(func=cmd_resume)
+
+    p_col = sub.add_parser("collect", help="Print QC summary and paths to all approved final deliverables.")
+    p_col.add_argument("job_id", help="Campaign job_id")
+    p_col.add_argument("--project-dir", help="Optional project directory override")
+    p_col.add_argument("--json", action="store_true", help="Print collection manifest as JSON")
+    p_col.set_defaults(func=cmd_collect)
+
+    p_can = sub.add_parser("cancel", help="Terminate tmux session and mark campaign cancelled.")
+    p_can.add_argument("job_id", help="Campaign job_id")
+    p_can.add_argument("--project-dir", help="Optional project directory override")
+    p_can.set_defaults(func=cmd_cancel)
+
+    p_ls = sub.add_parser("list", help="List all registered campaigns.")
+    p_ls.set_defaults(func=cmd_list)
+
+    p_run = sub.add_parser("_run")
+    p_run.add_argument("--run-dir", required=True)
+    p_run.add_argument("--resume", action="store_true")
+    p_run.set_defaults(func=cmd_internal_run)
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

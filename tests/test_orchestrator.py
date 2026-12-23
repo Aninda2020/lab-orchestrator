@@ -1,0 +1,742 @@
+"""Cross-platform unit tests for lab-orchestrator."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from lab_orchestrator import __version__, cli, core
+
+
+class TestLabOrchestratorCore(unittest.TestCase):
+    def test_default_agy_models_by_stage(self) -> None:
+        self.assertEqual(
+            core.resolve_agy_model("01_plan", {"task_id": "p1"}, {}),
+            "gemini-4-neon-high",
+        )
+        self.assertEqual(
+            core.resolve_agy_model("02_scientists", {"task_id": "s1"}, {}),
+            "gemini-4-neon-high",
+        )
+        self.assertEqual(
+            core.resolve_agy_model("03_qc", {"task_id": "q1"}, {}),
+            "gemini-4-neon-xhigh",
+        )
+        self.assertEqual(
+            core.resolve_agy_model("04_final", {"task_id": "f1"}, {}),
+            "gemini-4-neon-high",
+        )
+
+    def test_claude_blocked_on_agy_by_default(self) -> None:
+        clean_env = {k: v for k, v in os.environ.items() if k != "LAB_ORCH_ALLOW_PARTNER_MODELS"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaises(ValueError):
+                core.resolve_agy_model(
+                    "02_scientists",
+                    {"task_id": "s1", "model": "claude-opus-5-5-high"},
+                    {},
+                )
+            # Explicit opt-in override works
+            self.assertEqual(
+                core.resolve_agy_model(
+                    "02_scientists",
+                    {"task_id": "s1", "model": "claude-opus-5-5-high", "allow_non_gemini_on_agy": True},
+                    {},
+                ),
+                "claude-opus-5-5-high",
+            )
+
+    def test_unwrap_qc_json_response_and_result(self) -> None:
+        wrapped_agy = {
+            "conversation_id": "abc",
+            "status": "SUCCESS",
+            "response": '```json\n{"overall_status": "pass", "claims": [{"verdict": "supported"}]}\n```',
+        }
+        unwrapped = core._unwrap_qc_json(wrapped_agy)
+        self.assertEqual(unwrapped["overall_status"], "pass")
+        self.assertEqual(len(unwrapped["claims"]), 1)
+
+        wrapped_claude = {
+            "result": '{"overall_status": "warn", "claims": [{"verdict": "needs_rewording"}]}'
+        }
+        unwrapped2 = core._unwrap_qc_json(wrapped_claude)
+        self.assertEqual(unwrapped2["overall_status"], "warn")
+
+    def test_aggregate_qc_summary_skips_done_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "_orchestration" / "job1"
+            for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+                (run_dir / sub).mkdir(parents=True, exist_ok=True)
+
+            qc_file = run_dir / "03_qc" / "claude_qc.json"
+            done_file = run_dir / "03_qc" / "claude_qc_DONE.json"
+            qc_file.write_text(
+                json.dumps({
+                    "audited_task": "sci_1",
+                    "overall_status": "pass",
+                    "claims": [
+                        {"claim": "c1", "verdict": "supported"},
+                        {"claim": "c2", "verdict": "needs_rewording"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            done_file.write_text(
+                json.dumps({"task_id": "qc_1", "status": "done", "output_files": [str(qc_file)]}),
+                encoding="utf-8",
+            )
+
+            spec = core.normalize_spec({
+                "campaign_name": "unit_test",
+                "project_dir": str(root),
+                "stages": {
+                    "03_qc": [
+                        {
+                            "task_id": "qc_1",
+                            "backend": "external_handoff",
+                            "prompt": "Audit",
+                            "output_files": [str(qc_file)],
+                        }
+                    ]
+                },
+            })
+            state = core.make_initial_state(spec, "job1", run_dir, "lab_job1")
+            state["tasks"]["qc_1"]["output_files"] = [str(qc_file), str(done_file)]
+            core.atomic_write_json(run_dir / "spec.json", spec)
+            core.atomic_write_json(run_dir / "state.json", state)
+
+            orch = core.CampaignRunner(run_dir)
+            orch._aggregate_qc_summary()
+            summary = core.read_json(run_dir / "03_qc" / "qc_summary.json")
+            self.assertEqual(len(summary["audits"]), 1)
+            self.assertEqual(summary["audits"][0]["overall_status"], "pass")
+            self.assertEqual(summary["totals"]["supported"], 1)
+            self.assertEqual(summary["totals"]["needs_rewording"], 1)
+            self.assertEqual(summary["totals"]["unsupported"], 0)
+
+    def test_cli_init_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "skill"
+            out_ex = Path(td) / "example.json"
+            self.assertEqual(cli.main(["init-skill", "--out", str(out_dir)]), 0)
+            self.assertEqual(cli.main(["init-example", "--out", str(out_ex)]), 0)
+            # Without --force, overwriting existing files must fail cleanly
+            buf_err = io.StringIO()
+            with contextlib.redirect_stderr(buf_err):
+                self.assertEqual(cli.main(["init-skill", "--out", str(out_dir)]), 1)
+                self.assertEqual(cli.main(["init-example", "--out", str(out_ex)]), 1)
+            # With --force, overwriting succeeds
+            self.assertEqual(cli.main(["init-skill", "--out", str(out_dir), "--force"]), 0)
+            self.assertEqual(cli.main(["init-example", "--out", str(out_ex), "--force"]), 0)
+            self.assertTrue((out_dir / "SKILL.md").exists())
+            self.assertTrue(out_ex.exists())
+            parsed = json.loads(out_ex.read_text(encoding="utf-8"))
+            self.assertIn("stages", parsed)
+
+    def test_example_campaign_schema_and_models(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_ex = Path(td) / "example.json"
+            self.assertEqual(cli.main(["init-example", "--out", str(out_ex)]), 0)
+            raw = json.loads(out_ex.read_text(encoding="utf-8"))
+            norm = core.normalize_spec(raw)
+            self.assertEqual(list(norm["stages"].keys()), list(core.STAGES_ORDER))
+            for st, tasks in norm["stages"].items():
+                for t in tasks:
+                    if t["backend"] == "agy":
+                        model = core.resolve_agy_model(st, t, norm)
+                        self.assertTrue(model.startswith("gemini-"))
+
+    def test_cli_help_and_version(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["--help"])
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("init-skill", out)
+        self.assertIn("init-example", out)
+        self.assertIn("--version", out)
+        self.assertNotIn("_run", out)
+
+        buf_empty = io.StringIO()
+        with contextlib.redirect_stdout(buf_empty):
+            rc_empty = cli.main([])
+        self.assertEqual(rc_empty, 2)
+        self.assertIn("init-skill", buf_empty.getvalue())
+
+        buf_ver = io.StringIO()
+        with contextlib.redirect_stdout(buf_ver):
+            rc_ver = cli.main(["--version"])
+        self.assertEqual(rc_ver, 0)
+        self.assertEqual(buf_ver.getvalue().strip(), f"lab-orchestrator {__version__}")
+
+    def test_missing_tmux_is_handled_cleanly(self) -> None:
+        with mock.patch("lab_orchestrator.core.shutil.which", return_value=None):
+            self.assertFalse(core.tmux_session_exists("nonexistent_session"))
+
+    def test_env_var_allows_partner_model_override(self) -> None:
+        with mock.patch.dict(os.environ, {"LAB_ORCH_ALLOW_PARTNER_MODELS": "1"}):
+            model = core.resolve_agy_model(
+                "02_scientists",
+                {"task_id": "s1", "model": "claude-opus-5-5-high"},
+                {},
+            )
+            self.assertEqual(model, "claude-opus-5-5-high")
+
+    def test_qc_gate_edge_cases_and_override(self) -> None:
+        def make_qc_json(*verdicts: str, overall: str = "pass") -> str:
+            return json.dumps({
+                "overall_status": overall,
+                "claims": [{"claim": f"c{i}", "verdict": v} for i, v in enumerate(verdicts)],
+            })
+
+        cases = [
+            ("all_supported", make_qc_json("supported", "supported"), False),
+            ("unsupported", make_qc_json("supported", "unsupported"), True),
+            ("needs_rewording", make_qc_json("needs_rewording"), True),
+            ("misspelt_verdict", make_qc_json("suported"), True),
+            ("overall_revise", make_qc_json("supported", overall="revise"), True),
+            ("no_claims", make_qc_json(), True),
+            ("non_json", "I think it all looks fine", True),
+            ("gemini_wrapper_supported", json.dumps({"response": make_qc_json("supported")}), False),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for idx, (name, body, expect_blocked) in enumerate(cases):
+                run_dir = root / "_orchestration" / f"job_{idx}"
+                for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+                    (run_dir / sub).mkdir(parents=True, exist_ok=True)
+                qc_file = run_dir / "03_qc" / "q.json"
+                qc_file.write_text(body, encoding="utf-8")
+                spec = core.normalize_spec({
+                    "campaign_name": name,
+                    "project_dir": str(root),
+                    "stages": {
+                        "03_qc": [{"task_id": "qc", "backend": "shell", "command": "true", "output_file": str(qc_file)}]
+                    },
+                })
+                state = core.make_initial_state(spec, f"job_{idx}", run_dir, f"lab_job_{idx}")
+                state["tasks"]["qc"]["output_files"] = [str(qc_file)]
+                core.atomic_write_json(run_dir / "spec.json", spec)
+                core.atomic_write_json(run_dir / "state.json", state)
+
+                runner = core.CampaignRunner(run_dir)
+                runner._aggregate_qc_summary()
+                blocked = runner._qc_gate_blocks()
+                self.assertEqual(blocked, expect_blocked, f"Case '{name}' mismatch")
+                if expect_blocked:
+                    self.assertEqual(core.read_json(run_dir / "state.json")["status"], "qc_blocked")
+
+            # Corrected audit clears gate on re-aggregation
+            rd_fix = root / "_orchestration" / "job_1"
+            (rd_fix / "03_qc" / "q.json").write_text(make_qc_json("supported", "supported"), encoding="utf-8")
+            runner_fix = core.CampaignRunner(rd_fix, resume=True)
+            runner_fix._aggregate_qc_summary()
+            self.assertFalse(runner_fix._qc_gate_blocks())
+
+            # Accepted override covers exact blocking list, but NOT a newly added issue
+            rd_ov = root / "_orchestration" / "job_2"
+            st_ov = core.read_json(rd_ov / "state.json")
+            st_ov["qc_override"] = {
+                "reason": "accepted rewording",
+                "accepted_at": core.utc_now_iso(),
+                "accepted": st_ov["qc_summary"]["blocking"],
+            }
+            core.atomic_write_json(rd_ov / "state.json", st_ov)
+            runner_ov = core.CampaignRunner(rd_ov, resume=True)
+            runner_ov._aggregate_qc_summary()
+            self.assertFalse(runner_ov._qc_gate_blocks())
+
+            (rd_ov / "03_qc" / "q.json").write_text(
+                make_qc_json("needs_rewording", "unsupported"), encoding="utf-8"
+            )
+            runner_ov2 = core.CampaignRunner(rd_ov, resume=True)
+            runner_ov2._aggregate_qc_summary()
+            self.assertTrue(runner_ov2._qc_gate_blocks())
+
+    def test_accept_qc_validation_in_cmd_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "_orchestration" / "job_val"
+            for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+                (run_dir / sub).mkdir(parents=True, exist_ok=True)
+            spec = core.normalize_spec({
+                "campaign_name": "val",
+                "project_dir": str(root),
+                "stages": {"03_qc": [{"task_id": "qc", "backend": "shell", "command": "true"}]},
+            })
+            state = core.make_initial_state(spec, "job_val", run_dir, "lab_job_val")
+            state["status"] = "failed"
+            core.atomic_write_json(run_dir / "spec.json", spec)
+            core.atomic_write_json(run_dir / "state.json", state)
+
+            ns = core.build_parser().parse_args(["resume", "job_val", "--project-dir", str(root), "--accept-qc", "ok"])
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                rc = core.cmd_resume(ns)
+            self.assertEqual(rc, 1)
+            self.assertIn("qc_blocked", buf.getvalue())
+
+            state["status"] = "qc_blocked"
+            core.atomic_write_json(run_dir / "state.json", state)
+            ns_empty = core.build_parser().parse_args(["resume", "job_val", "--project-dir", str(root), "--accept-qc", "   "])
+            buf2 = io.StringIO()
+            with contextlib.redirect_stderr(buf2):
+                rc2 = core.cmd_resume(ns_empty)
+            self.assertEqual(rc2, 1)
+
+    def test_audit_hardening_regressions(self) -> None:
+        # #21 unknown stage key rejected
+        with self.assertRaises(ValueError):
+            core.normalize_spec({"project_dir": ".", "stages": {"3_qc": [{"task_id": "a", "backend": "shell", "command": "true"}]}})
+        # #14 path traversal in task_id rejected
+        with self.assertRaises(ValueError):
+            core.normalize_spec({"project_dir": ".", "stages": {"02_scientists": [{"task_id": "../bad", "backend": "shell", "command": "true"}]}})
+        # #22 unknown depends_on, string depends_on, string raw_data_paths, bad backoff/parallel rejected
+        with self.assertRaises(ValueError):
+            core.normalize_spec({"project_dir": ".", "stages": {"02_scientists": [{"task_id": "a", "backend": "shell", "command": "true", "depends_on": ["typo"]}]}})
+        with self.assertRaises(ValueError):
+            core.normalize_spec({"project_dir": ".", "stages": {"02_scientists": [{"task_id": "a", "backend": "shell", "command": "true", "depends_on": "a"}]}})
+        with self.assertRaises(ValueError):
+            core.normalize_spec({"project_dir": ".", "raw_data_paths": "/a/b", "stages": {"01_plan": [{"task_id": "a", "backend": "shell", "command": "true"}]}})
+        with self.assertRaises(ValueError):
+            core.normalize_spec({"project_dir": ".", "max_parallel_qc": None, "stages": {"01_plan": [{"task_id": "a", "backend": "shell", "command": "true"}]}})
+        with self.assertRaises(ValueError):
+            core.normalize_spec({"project_dir": ".", "backoff_schedule": [], "stages": {"01_plan": [{"task_id": "a", "backend": "shell", "command": "true"}]}})
+
+        # #17 / N12 / T8 / W5 transient vs ordinary error classification
+        for transient_msg in (
+            "500 Internal Server Error",
+            "API Error: 500 oops",
+            "HTTP/1.1 503",
+            "429",
+            "Error 429",
+            "HTTP Error 429",
+            "Error: 429",
+            "Request failed with status code 429",
+            '{"error":{"code":429}}',
+            '{"error":{"code":503}}',
+            "[429]",
+            "You exceeded your current quota, please check your plan",
+            "Quota exceeded for metric generate_requests_per_minute",
+            "Individual quota reached. Resets in 2h",
+            "Overloaded",
+            "529 Overloaded",
+            "No capacity available for model on the server",
+            "503 UNAVAILABLE",
+            "Error 503",
+            "error code: 502",
+            "operation timed out",
+            "context deadline exceeded",
+            "ECONNRESET",
+            "RESOURCE_EXHAUSTED",
+            "429 Too Many Requests",
+        ):
+            self.assertEqual(core.classify_error(transient_msg, 1), "transient", transient_msg)
+        for non_transient_msg in (
+            "aligned 500 sequences",
+            "aligned 529 sequences",
+            "error: overloaded operator not found",
+            "storage quota limit reached",
+            "buffer capacity exceeded by input",
+            "disk quota exceeded",
+            "solver timed out",
+            "error 502 residues missing",
+        ):
+            self.assertEqual(core.classify_error(non_transient_msg, 1), "error", non_transient_msg)
+
+        # #25 / T6 prose around single fenced QC JSON unwrapped; multiple/unfenced/malformed second blocks -> ambiguous
+        prose = 'Here is the audit:\n```json\n{"overall_status": "pass", "claims": [{"verdict": "supported"}]}\n```\nDone.'
+        self.assertEqual(core._unwrap_qc_json({"response": prose})["overall_status"], "pass")
+        two_fences = (
+            'Draft:\n```json\n{"overall_status": "pass", "claims": [{"verdict": "supported"}]}\n```\n'
+            'Final:\n```json\n{"overall_status": "fail", "claims": [{"verdict": "unsupported"}]}\n```'
+        )
+        self.assertEqual(core._unwrap_qc_json({"response": two_fences})["overall_status"], "ambiguous")
+        unfenced_second = (
+            'Draft:\n```json\n{"overall_status": "pass", "claims": [{"verdict": "supported"}]}\n```\n'
+            'Final: {"overall_status": "fail", "claims": [{"verdict": "unsupported"}]}'
+        )
+        self.assertEqual(core._unwrap_qc_json({"response": unfenced_second})["overall_status"], "ambiguous")
+        malformed_second = (
+            'Draft:\n```json\n{"overall_status": "pass", "claims": [{"verdict": "supported"}]}\n```\n'
+            'Final:\n```json\n{"overall_status": "fail", "claims": [{"verdict": "unsupported"}],}\n```'
+        )
+        self.assertEqual(core._unwrap_qc_json({"response": malformed_second})["overall_status"], "ambiguous")
+
+        # #13 / Bug G / T9 safe_shell_substitute handles bare, double-quoted, comments, and $() safely
+        sub = core.safe_shell_substitute("ls {project_dir}", {"project_dir": "/tmp/a; touch PWNED; #x"})
+        self.assertIn("'/tmp/a; touch PWNED; #x'", sub)
+        sub_dq = core.safe_shell_substitute('ls "{project_dir}"', {"project_dir": "/tmp/p$(touch PWNED)"})
+        self.assertEqual(sub_dq, 'ls "/tmp/p\\$(touch PWNED)"')
+        sub_mid = core.safe_shell_substitute('cat "file:{run_dir}/x"', {"run_dir": "/my proj"})
+        self.assertEqual(sub_mid, 'cat "file:/my proj/x"')
+        sub_comment = core.safe_shell_substitute("# don't stop\nls {project_dir}", {"project_dir": "/tmp/p; touch PWNED; x"})
+        self.assertIn("ls '/tmp/p; touch PWNED; x'", sub_comment)
+        sub_cmdsub = core.safe_shell_substitute('echo "$(ls {project_dir})"', {"project_dir": "/tmp/p; touch PWNED; x"})
+        self.assertEqual(sub_cmdsub, 'echo "$(ls \'/tmp/p; touch PWNED; x\')"')
+        sub_heredoc = core.safe_shell_substitute(
+            "cat <<EOF\nit's\nEOF\nls {project_dir}",
+            {"project_dir": "/tmp/p; touch PWNED; x"},
+        )
+        self.assertIn("ls '/tmp/p; touch PWNED; x'", sub_heredoc)
+
+        # Bug E sensitive env filter excludes API keys/tokens/secrets
+        self.assertFalse(core._is_safe_tmux_env("MY_API_KEY"))
+        self.assertFalse(core._is_safe_tmux_env("OPENAI_SECRET_TOKEN"))
+        self.assertFalse(core._is_safe_tmux_env("LAB_ORCH_ALLOW_PARTNER_MODELS"))
+        self.assertTrue(core._is_safe_tmux_env("FOO"))
+
+        # T1/T3/delinput/N4b stash & restore semantics
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "_orchestration" / "stash_test"
+            for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+                (run_dir / sub).mkdir(parents=True, exist_ok=True)
+            old_out = run_dir / "02_scientists" / "a.json"
+            ckp_out = run_dir / "02_scientists" / "run.ckp.gz"
+            resume_out = run_dir / "02_scientists" / "memo.db"
+            ext_out = root / "master.tsv"
+            old_out.write_text("old", encoding="utf-8")
+            ckp_out.write_text("95%", encoding="utf-8")
+            resume_out.write_text("state", encoding="utf-8")
+            ext_out.write_text("row1\n", encoding="utf-8")
+            spec = core.normalize_spec({
+                "campaign_name": "stash_test",
+                "project_dir": str(root),
+                "stages": {
+                    "02_scientists": [{
+                        "task_id": "s",
+                        "backend": "shell",
+                        "command": "true",
+                        "output_file": str(old_out),
+                        "output_files": [str(ckp_out), str(resume_out), str(ext_out)],
+                        "resume_files": [str(resume_out)],
+                    }]
+                },
+            })
+            state = core.make_initial_state(spec, "stash_test", run_dir, "lab_stash_test")
+            core.atomic_write_json(run_dir / "spec.json", spec)
+            core.atomic_write_json(run_dir / "state.json", state)
+            runner = core.CampaignRunner(run_dir)
+            task = spec["stages"]["02_scientists"][0]
+            outs = [old_out, ckp_out, resume_out, ext_out]
+            protected, ext_fps = runner._classify_protected_outputs(task, outs)
+            self.assertIn(ckp_out.resolve(), protected)
+            self.assertIn(resume_out.resolve(), protected)
+            self.assertIn(ext_out.resolve(), protected)
+            self.assertNotIn(old_out.resolve(), protected)
+            # External project file is fingerprinted (must change to pass); checkpoints/resume_files are not
+            self.assertIn(ext_out, ext_fps)
+            self.assertNotIn(ckp_out, ext_fps)
+            self.assertNotIn(resume_out, ext_fps)
+            stashed = runner._stash_declared_outputs(task, outs, protected)
+            self.assertFalse(old_out.exists())
+            self.assertTrue(ckp_out.exists())
+            self.assertTrue(resume_out.exists())
+            self.assertTrue(ext_out.exists())
+            runner._restore_stashed_outputs("s", stashed, "02_scientists")
+            self.assertTrue(old_out.exists())
+            self.assertEqual(old_out.read_text(encoding="utf-8"), "old")
+            # Fingerprint includes (ino, mtime_ns, ctime_ns, size, sha256) and changes on rewrite
+            fp1 = core._file_fingerprint(ext_out)
+            self.assertIsNotNone(fp1)
+            self.assertEqual(len(fp1), 5)
+            self.assertEqual(core._file_fingerprint(ext_out), fp1)
+            ext_out.write_text("row1\nrow2\n", encoding="utf-8")
+            self.assertNotEqual(core._file_fingerprint(ext_out), fp1)
+
+        # #8 exact tmux target prefix
+        self.assertEqual(core._tmux_target("lab_run1"), "=lab_run1")
+        self.assertEqual(core._tmux_target("=lab_run1"), "=lab_run1")
+
+        # Fast tail_lines on multi-line file
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "big.log"
+            p.write_text("\n".join(f"line_{i}" for i in range(5000)) + "\n", encoding="utf-8")
+            self.assertEqual(core.tail_lines(p, 3), ["line_4997", "line_4998", "line_4999"])
+
+
+def _qc(*tasks: str, verdict: str = "supported") -> str:
+    """Return a QC verdict file that covers `tasks`."""
+    return json.dumps({
+        "audited_tasks": list(tasks),
+        "overall_status": "pass",
+        "claims": [{"claim": "c", "verdict": verdict}],
+    })
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "needs a POSIX system with bash")
+class TestOutputFreshness(unittest.TestCase):
+    """A task counts as done only if it really produced its declared outputs.
+
+    Tasks run through the real runner, without tmux. `agy` is a small stand-in script.
+    """
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.runs = 0
+        for patcher in (
+            mock.patch.dict(os.environ, {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}),
+            mock.patch.object(core, "HEARTBEAT_INTERVAL_SEC", 0.05),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # CampaignRunner.run() installs its own handlers
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+
+    def fake_agy(self, body: str) -> None:
+        exe = self.bin / "agy"
+        exe.write_text("#!/usr/bin/env bash\n" + body + "\n", encoding="utf-8")
+        exe.chmod(0o755)
+
+    def fake_agy_partial_then(self, target: Path, then: str) -> None:
+        """First call writes part of `target` and hits a rate limit. The second call runs `then`."""
+        flag = self.root / "first_call_done"
+        self.fake_agy(
+            f"if [ ! -e '{flag}' ]; then touch '{flag}'; printf '{{\"par' > '{target}'; "
+            f"echo 'Error 429' >&2; exit 1; fi; {then}"
+        )
+
+    def new_run(self, stages: dict) -> Path:
+        self.runs += 1
+        job_id = f"job{self.runs}"
+        run_dir = self.project / "_orchestration" / job_id
+        for sub in ("logs", *core.STAGES_ORDER):
+            (run_dir / sub).mkdir(parents=True)
+        spec = core.normalize_spec({
+            "project_dir": str(self.project),
+            "backoff_schedule": [0.01],
+            "stages": stages,
+        })
+        core.atomic_write_json(run_dir / "spec.json", spec)
+        core.atomic_write_json(run_dir / "state.json", core.make_initial_state(spec, job_id, run_dir, f"lab_{job_id}"))
+        return run_dir
+
+    def run_campaign(self, run_dir: Path, resume: bool = False) -> dict:
+        with mock.patch.object(core.random, "uniform", return_value=0.0):
+            core.CampaignRunner(run_dir, resume=resume).run()
+        return core.read_json(run_dir / "state.json")
+
+    def run_task(self, **task) -> dict:
+        """Run one Stage 2 task and return its saved state."""
+        self.last_run = self.new_run({"02_scientists": [{"task_id": "t", **task}]})
+        return self.run_campaign(self.last_run)["tasks"]["t"]
+
+    # -- Existing files outside the run directory -------------------------------------------
+
+    def test_new_report_replaces_old_one_when_data_change(self) -> None:
+        report = self.project / "report.md"
+        run_dir = self.new_run({
+            "02_scientists": [{
+                "task_id": "s", "backend": "shell",
+                "command": "echo data > {output_file}", "output_file": "02_scientists/x",
+            }],
+            "03_qc": [{
+                "task_id": "q", "backend": "shell",
+                "command": f"echo '{_qc('s')}' > {{output_file}}", "output_file": "03_qc/q.json",
+            }],
+            "04_final": [{"task_id": "f", "backend": "agy", "prompt": "p", "output_file": str(report)}],
+        })
+        self.fake_agy("""echo '{"response": "OLD report"}'""")
+        self.assertEqual(self.run_campaign(run_dir)["status"], "done")
+        self.assertEqual(report.read_text(encoding="utf-8").strip(), "OLD report")
+
+        (run_dir / "02_scientists" / "x").unlink()
+        self.fake_agy("""echo '{"response": "NEW report"}'""")
+        self.assertEqual(self.run_campaign(run_dir, resume=True)["status"], "done")
+        self.assertEqual(report.read_text(encoding="utf-8").strip(), "NEW report")
+        backups = list((run_dir / "04_final" / ".stale").glob("report.md.*"))
+        self.assertEqual([b.read_text(encoding="utf-8").strip() for b in backups], ["OLD report"])
+
+    def test_worker_that_writes_nothing_fails(self) -> None:
+        old = self.project / "table.json"
+        old.write_text("old", encoding="utf-8")
+        self.fake_agy("exit 0")
+        for task in ({"backend": "agy", "prompt": "p"}, {"backend": "shell", "command": "true"}):
+            with self.subTest(backend=task["backend"]):
+                state = self.run_task(output_file=str(old), **task)
+                self.assertEqual(state["status"], "failed")
+                self.assertIn("not updated", state["last_error"])
+                self.assertEqual(old.read_text(encoding="utf-8"), "old")
+
+    def test_half_written_file_is_replaced_by_printed_answer(self) -> None:
+        out = self.project / "answer.json"
+        out.write_text('{"par', encoding="utf-8")
+        self.fake_agy("""echo '{"full": 1}'""")
+        self.assertEqual(self.run_task(backend="agy", prompt="p", output_file=str(out))["status"], "done")
+        self.assertEqual(core.read_json(out), {"full": 1})
+
+    def test_existing_file_that_is_updated_passes(self) -> None:
+        out = self.project / "master.tsv"
+        out.write_text("row1\n", encoding="utf-8")
+        state = self.run_task(backend="shell", command="echo row2 >> {output_file}", output_file=str(out))
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(out.read_text(encoding="utf-8"), "row1\nrow2\n")
+
+    # -- Retries after a failed attempt that left a partial file ----------------------------
+
+    def test_retry_that_prints_replaces_partial_file(self) -> None:
+        out = self.project / "answer.json"
+        out.write_text('{"orig": 1}', encoding="utf-8")
+        self.fake_agy_partial_then(out, """echo '{"full": 1}'""")
+        state = self.run_task(backend="agy", prompt="p", output_file=str(out))
+        self.assertEqual((state["status"], state["retries"]), ("done", 1))
+        self.assertEqual(core.read_json(out), {"full": 1})
+
+    def test_retry_that_writes_the_file_passes(self) -> None:
+        out = self.project / "answer.json"
+        out.write_text('{"orig": 1}', encoding="utf-8")
+        self.fake_agy_partial_then(out, f"""echo '{{"full": 1}}' > '{out}'""")
+        state = self.run_task(backend="agy", prompt="p", output_file=str(out))
+        self.assertEqual((state["status"], state["retries"]), ("done", 1))
+        self.assertEqual(core.read_json(out), {"full": 1})
+
+    def test_shell_retry_that_writes_nothing_fails(self) -> None:
+        out = self.project / "table.tsv"
+        out.write_text("orig", encoding="utf-8")
+        flag = self.root / "tried"
+        state = self.run_task(
+            backend="shell", output_file=str(out),
+            command=f"if [ ! -e '{flag}' ]; then touch '{flag}'; echo part > '{out}'; exit 75; fi; true",
+        )
+        self.assertEqual((state["status"], state["retries"]), ("failed", 1))
+        self.assertIn("not updated", state["last_error"])
+
+    def test_partial_file_inside_run_directory_is_replaced(self) -> None:
+        # new_run() numbers jobs, so the path of the first run is known in advance
+        out = self.project / "_orchestration" / "job1" / "02_scientists" / "answer.json"
+        self.fake_agy_partial_then(out, """echo '{"full": 1}'""")
+        state = self.run_task(backend="agy", prompt="p", output_file="02_scientists/answer.json")
+        self.assertEqual((state["status"], state["retries"]), ("done", 1))
+        self.assertEqual(core.read_json(out), {"full": 1})
+
+    # -- Checkpoints ------------------------------------------------------------------------
+
+    def test_failed_attempts_keep_checkpoints(self) -> None:
+        ckp = self.project / "run.ckp.gz"
+        progress = self.project / "progress.db"
+        for f in (ckp, progress):
+            f.write_text("95%", encoding="utf-8")
+        self.fake_agy("echo boom >&2; exit 1")
+        state = self.run_task(
+            backend="agy", prompt="p", max_non_transient_retries=0,
+            output_files=["02_scientists/a.json", str(ckp), str(progress)], resume_files=[str(progress)],
+        )
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual([f.read_text(encoding="utf-8") for f in (ckp, progress)], ["95%", "95%"])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("tmux"), "needs Linux with tmux")
+class TestTmuxEndToEnd(unittest.TestCase):
+    """Run the installed command line against a private tmux server."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="lo_")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        self.env.update(
+            TMUX_TMPDIR=str(self.root),
+            LAB_ORCH_HOME=str(self.root / "home"),
+            PYTHONPATH=str(Path(core.__file__).resolve().parents[1]),
+        )
+        self.addCleanup(subprocess.run, ["tmux", "kill-server"], env=self.env, capture_output=True)
+
+    def cli(self, *args: str, expect: int = 0) -> str:
+        res = subprocess.run(
+            [sys.executable, "-m", "lab_orchestrator", *args],
+            env=self.env, cwd=self.root, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(res.returncode, expect, f"{args}\n{res.stdout}\n{res.stderr}")
+        return res.stdout
+
+    def submit(self, job_id: str, stages: dict) -> Path:
+        spec = self.root / f"{job_id}.json"
+        spec.write_text(json.dumps({"project_dir": str(self.root), "stages": stages}), encoding="utf-8")
+        self.cli("submit", str(spec), "--job-id", job_id)
+        return self.root / "_orchestration" / job_id
+
+    def wait_for(self, run_dir: Path, check, what: str) -> dict:
+        deadline = time.monotonic() + 45
+        state: dict = {}
+        while time.monotonic() < deadline:
+            state = core.read_json(run_dir / "state.json")
+            if check(state):
+                return state
+            time.sleep(0.1)
+        self.fail(f"Timed out waiting for {what}: {json.dumps(state, indent=2)}")
+
+    def wait_until_stopped(self, job_id: str) -> None:
+        """Wait for the tmux session to close, so that the job can be resumed."""
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if not json.loads(self.cli("status", job_id, "--json"))["tmux_alive"]:
+                return
+            time.sleep(0.1)
+        self.fail(f"tmux session of {job_id} did not close")
+
+    def test_qc_stop_then_corrected_audit_completes(self) -> None:
+        run_dir = self.submit("audit", {
+            "02_scientists": [{
+                "task_id": "s", "backend": "shell",
+                "command": "echo run >> {project_dir}/runs; echo 1 > {output_file}", "output_file": "02_scientists/x",
+            }],
+            "03_qc": [{
+                "task_id": "q", "backend": "shell",
+                "command": f"echo '{_qc('s', verdict='unsupported')}' > {{output_file}}", "output_file": "03_qc/q.json",
+            }],
+            "04_final": [{
+                "task_id": "f", "backend": "shell",
+                "command": "echo report > {output_file}", "output_file": "04_final/report.md",
+            }],
+        })
+        report = run_dir / "04_final" / "report.md"
+        self.wait_for(run_dir, lambda s: s["status"] == "qc_blocked", "the QC stop")
+        self.assertFalse(report.exists())
+        self.wait_until_stopped("audit")
+        self.assertIn("QC STOP", self.cli("status", "audit"))
+        self.assertFalse(json.loads(self.cli("collect", "audit", "--json"))["approved"])
+
+        (run_dir / "03_qc" / "q.json").write_text(_qc("s"), encoding="utf-8")
+        self.cli("resume", "audit")
+        self.wait_for(run_dir, lambda s: s["status"] == "done", "completion")
+        collected = json.loads(self.cli("collect", "audit", "--json"))
+        self.assertTrue(collected["approved"])
+        self.assertEqual(collected["final_deliverables"], [str(report)])
+        # The finished Stage 2 task was not run again
+        self.assertEqual((self.root / "runs").read_text(encoding="utf-8").split(), ["run"])
+        self.assertIn("audit", self.cli("list"))
+
+    def test_cancel_stops_worker(self) -> None:
+        run_dir = self.submit("stop", {
+            "02_scientists": [{"task_id": "s", "backend": "shell", "command": "sleep 300"}],
+        })
+        pid = self.wait_for(run_dir, lambda s: s["tasks"]["s"]["pid"], "a running worker")["tasks"]["s"]["pid"]
+        self.cli("cancel", "stop")
+        self.assertEqual(core.read_json(run_dir / "state.json")["status"], "cancelled")
+        self.assertFalse(core.is_pid_alive(pid))
+        self.assertFalse(json.loads(self.cli("status", "stop", "--json"))["tmux_alive"])
+
+
+if __name__ == "__main__":
+    unittest.main()

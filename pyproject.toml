@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lab-orchestrator"
+version = "0.1.0"
+description = "Zero-timeout, multi-week 4-tier scientific multi-agent orchestrator for Gemini (Antigravity), Claude Science, and native HPC compute inside detached tmux sessions."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+keywords = [
+    "multi-agent",
+    "orchestrator",
+    "scientific-computing",
+    "bioinformatics",
+    "antigravity",
+    "gemini",
+    "claude-science",
+    "tmux",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Homepage = "https://github.com/Aninda2020/lab-orchestrator"
+Repository = "https://github.com/Aninda2020/lab-orchestrator"
+Issues = "https://github.com/Aninda2020/lab-orchestrator/issues"
+Changelog = "https://github.com/Aninda2020/lab-orchestrator/blob/main/CHANGELOG.md"
+
+[project.scripts]
+lab-orchestrator = "lab_orchestrator.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+lab_orchestrator = ["assets/*"]

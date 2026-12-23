@@ -1,0 +1,73 @@
+{
+  "campaign_name": "example_4tier_scientific_study",
+  "project_dir": "/path/to/your/project",
+  "raw_data_paths": [
+    "/path/to/your/project/data/measurements.tsv",
+    "/path/to/your/project/structures/"
+  ],
+  "max_parallel_scientists": 3,
+  "max_parallel_qc": 2,
+  "stages": {
+    "01_plan": [
+      {
+        "task_id": "plan_router",
+        "backend": "agy",
+        "model": "gemini-4-neon-high",
+        "prompt": "Inspect the raw data files in {project_dir} and produce a structured analysis plan JSON at {output_file} listing quantitative metrics, controls, and acceptance criteria.",
+        "output_file": "{run_dir}/01_plan/plan.json"
+      }
+    ],
+    "02_scientists": [
+      {
+        "task_id": "hpc_compute",
+        "backend": "shell",
+        "command": "python3 scripts/run_analysis.py --input data/measurements.tsv --out {run_dir}/02_scientists/compute_metrics.tsv",
+        "output_files": [
+          "{run_dir}/02_scientists/compute_metrics.tsv"
+        ]
+      },
+      {
+        "task_id": "gemini_scientist",
+        "backend": "agy",
+        "model": "gemini-4-neon-high",
+        "depends_on": ["hpc_compute"],
+        "prompt": "Read data/measurements.tsv and {run_dir}/02_scientists/compute_metrics.tsv. Perform statistical benchmarking and write a structured JSON summary to {output_file}.",
+        "output_file": "{run_dir}/02_scientists/gemini_analysis.json"
+      },
+      {
+        "task_id": "claude_science_biomodel",
+        "backend": "external_handoff",
+        "prompt": "Run the managed bio-model prediction workflow in Claude Science on structures/ and save outputs into {run_dir}/02_scientists/.",
+        "output_files": [
+          "{run_dir}/02_scientists/biomodel_metrics.json"
+        ]
+      }
+    ],
+    "03_qc": [
+      {
+        "task_id": "gemini_audits_claude",
+        "backend": "agy",
+        "model": "gemini-4-neon-xhigh",
+        "prompt": "Independently audit {run_dir}/02_scientists/biomodel_metrics.json directly against the raw files. Output strict QC JSON with audited_tasks=[\"claude_science_biomodel\"], overall_status, and claims (verdict in supported/needs_rewording/unsupported) to {output_file}.",
+        "output_file": "{run_dir}/03_qc/gemini_audits_claude.json"
+      },
+      {
+        "task_id": "claude_audits_gemini",
+        "backend": "external_handoff",
+        "prompt": "In Claude Science, independently recompute every claim in {run_dir}/02_scientists/compute_metrics.tsv and {run_dir}/02_scientists/gemini_analysis.json directly from raw files, write {run_dir}/03_qc/claude_audits_gemini.json with audited_tasks=[\"hpc_compute\", \"gemini_scientist\"], and write the DONE marker.",
+        "output_files": [
+          "{run_dir}/03_qc/claude_audits_gemini.json"
+        ]
+      }
+    ],
+    "04_final": [
+      {
+        "task_id": "final_presenter",
+        "backend": "agy",
+        "model": "gemini-4-neon-high",
+        "prompt": "Read {run_dir}/03_qc/qc_summary.json and all Stage 3 QC audits. Synthesize only QC-supported claims into a concise Markdown report at {output_file}.",
+        "output_file": "{run_dir}/04_final/final_report.md"
+      }
+    ]
+  }
+}
