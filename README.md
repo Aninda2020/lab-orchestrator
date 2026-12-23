@@ -57,6 +57,17 @@
 | `bash` | Runs `shell` tasks | Already on most systems |
 | `git` | Lets `pip` install from GitHub | `sudo apt install git` or `brew install git` |
 
+### Supported systems
+
+| System | Status |
+| :--- | :--- |
+| Linux with `tmux` | Supported, and tested from start to finish |
+| macOS with `tmux` | Should work. Automated tests run there, but the full `tmux` test runs only on Linux |
+| Windows with WSL2 | Should work like Linux, but is not tested yet. Install and sign in to `agy` and `claude` inside WSL |
+| Windows without WSL2, or any system without `tmux` | Not supported yet |
+
+A computer that goes to sleep pauses the campaign, so turn off automatic sleep for long runs.
+
 ### AI tools and accounts
 
 For the full workflow, where Gemini and Claude check each other's work, set up Antigravity CLI **and** Claude Science. Claude Code CLI is an extra option. You need only the ones that your campaign uses.
@@ -306,6 +317,12 @@ The reason and the accepted problems are recorded in `state.json` and shown by `
 - `overall_status` is `pass`, `revise`, or `fail`.
 
 `lab-orchestrator` checks that each task is listed. It cannot judge how thorough an audit was, so ask for at least one claim per task.
+
+### Keep the auditor independent
+
+**`lab-orchestrator` does not check which model wrote a result and which one audited it.** If you give both jobs to the same model, the audit can still pass. When you write a campaign, have Claude audit Gemini's work and Gemini audit Claude's, as in the [default model routing](#default-model-routing-policy) and the example from `init-example`.
+
+If a tool runs out of quota or is unavailable, the campaign waits or stops. It never hands the task to a different model by itself.
 
 ## Outputs and checkpoint protection (`resume_files`)
 
