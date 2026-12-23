@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": 1,
+      "claim": "In data/puromycin.csv (n=23: 12 treated, 11 untreated across 6 concentrations from 0.02 to 1.10 ppm), independently refitted and matching {run_dir}/02_scientists/mm_fit.json, puromycin treatment significantly increases Vmax from 160.28 +/- 6.90 to 212.68 +/- 6.61 counts/min/min (Delta Vmax = +52.40 +/- 9.55 counts/min/min, +32.7%; profile 95% CI [31.34, 73.09], Wald [32.41, 72.39]; nested F(1,19)=25.52, p=7.08e-5; residual SD=10.40)."
+    },
+    {
+      "id": 2,
+      "claim": "Km does not differ significantly between states in the full Michaelis-Menten fit (treated 0.0641 +/- 0.0079 ppm vs untreated 0.0477 +/- 0.0083 ppm; Delta Km = +0.0164 +/- 0.0114 ppm, +34.4%; nested F(1,19)=1.72, p=0.206), but the wide 95% CI (profile [-0.0104, +0.0419], Wald [-0.0075, +0.0403] ppm) spans from a modest decrease to a large increase, so the data are consistent with unchanged Km without proving Km is invariant."
+    },
+    {
+      "id": 3,
+      "claim": "Compared against the no-treatment-effect null control (shared Vmax=190.81 +/- 8.76 counts/min/min, shared Km=0.0604 +/- 0.0108 ppm, RSS=7276.55, df=21), both the full model (RSS=2055.05, F(2,19)=24.14, p=6.07e-6) and the parsimonious Vmax-only shared-Km model (Km=0.0580 +/- 0.0059 ppm; Vmax=208.63 +/- 5.80 treated vs 166.60 +/- 5.81 untreated; Delta Vmax=+42.03 +/- 6.27, 95% CI [28.94, 55.11]; RSS=2240.89, F(1,20)=44.94, p=1.59e-6) strongly reject no effect, supporting a Vmax-driven treatment response."
+    },
+    {
+      "id": 4,
+      "claim": "Residual diagnostics grounded in raw replicates of data/puromycin.csv across all 12 (state, conc) cells show no lack of fit for the Michaelis-Menten model against pure replicate error (SS_pure=1094.50, df=11, pure SD=9.98 counts/min/min; lack-of-fit F(8,11)=1.21, p=0.377) and support the shared-variance assumption (separate-fit residual SDs 10.93 [df=10] treated vs 9.77 [df=9] untreated, F(10,9)=1.25, two-sided p=0.746; Welch separate-variance Delta Vmax p=2.55e-5, Delta Km p=0.165)."
+    },
+    {
+      "id": 5,
+      "claim": "Key limits are small sample size (n=23, <=2 replicates/cell) with a missing untreated replicate at 1.10 ppm (n=1, rate=160 anchoring untreated Vmax), large replicate spread at the only sub-Km concentration of 0.02 ppm (treated 76 vs 47, |diff|=29; untreated 67 vs 51, |diff|=16 counts/min/min), and high within-group Vmax-Km collinearity (r=0.77 treated, r=0.78 untreated), which shifts Delta Vmax from +52.40 (full) to +42.03 (shared-Km) and reduces power to detect Km shifts."
+    }
+  ]
+}

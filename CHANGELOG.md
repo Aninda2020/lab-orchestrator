@@ -11,6 +11,8 @@ Notable changes to this project are listed here. The format follows [Keep a Chan
 - **Enforced cross-model QC independence (`enforce_cross_model_qc: true` default):** Records `author_family` on every task and blocks at `qc_blocked` (`same_model_family_audit`) if a Stage 2 LLM task (`gemini` or `claude`) is audited only by the same model family in Stage 3.
 - **Opt-in bounded QC revision loop (`max_iterations`, default `1`, range `1..10`):** When `max_iterations > 1` and Stage 3 blocks, archives Round `k` artifacts to `rounds/round_0k/`, writes `03_qc/qc_feedback_round_0k.json`, feeds critique back to flagged Stage 2 tasks (explicitly noting that well-supported negative or null results are valid `supported` outcomes), and re-runs Stage 3. Stops early at `qc_blocked` on stagnation (identical blocking signature across consecutive rounds) or when `max_iterations` is reached.
 - **Quota wait pause (`max_retry_minutes`):** Optional cap on continuous `waiting_retry` time that pauses the campaign cleanly in `status = "quota_paused"` (exit code `4`), resumable via `lab-orchestrator resume <job_id>`.
+- **Worked example (`examples/puromycin`):** A real campaign on a public enzyme-kinetics dataset, with its data, campaign file, both audit rounds, and final report.
+- New and redrawn README diagrams, including the revision loop and who may audit whom.
 
 ### Changed
 

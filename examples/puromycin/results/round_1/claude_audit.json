@@ -1,0 +1,58 @@
+{
+ "audited_tasks": [
+  "mm_fit",
+  "interpret"
+ ],
+ "auditor_family": "claude",
+ "overall_status": "revise",
+ "claims": [
+  {
+   "claim": "mm_fit: Vmax 212.68 (SE 6.61) treated, 160.28 (6.90) untreated; Km 0.0641 (0.0079) and 0.0477 (0.0083); F tests 25.52 (p 7.1e-5) for Vmax, 1.72 (p 0.21) for Km.",
+   "audited_task": "mm_fit",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "R nls gives the same estimates, standard errors and F tests."
+  },
+  {
+   "claim": "interpret claim 1: puromycin raises Vmax by 52.40 +/- 9.55, F(1,19)=25.52, p=7.08e-5.",
+   "audited_task": "interpret",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "Profile CI 31.34 to 73.09 and Wald CI 32.41 to 72.39 reproduced."
+  },
+  {
+   "claim": "interpret claim 2: Km difference +0.0164 +/- 0.0114 is not significant, p=0.206, and equality is not proven.",
+   "audited_task": "interpret",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "Profile CI -0.0104 to 0.0419 reproduced."
+  },
+  {
+   "claim": "interpret claim 3: no-effect model rejected; shared-Km model gives Vmax 208.63 and 166.60.",
+   "audited_task": "interpret",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "RSS, F and p values reproduced."
+  },
+  {
+   "claim": "interpret claim 4: no lack of fit, pure SD=9.98.",
+   "audited_task": "interpret",
+   "verdict": "needs_rewording",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "Lack-of-fit and variance tests reproduced, but pure-replicate SD is 9.975 from sqrt(1094.5/11), 9.97 to two decimals, not 9.98."
+  },
+  {
+   "claim": "interpret claim 5: 0.02 ppm is the only sub-Km concentration.",
+   "audited_task": "interpret",
+   "verdict": "needs_rewording",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "False for treated: 0.06 ppm is also below the treated Km of 0.0641. True only for untreated (Km 0.0477). The other limits are correct."
+  }
+ ]
+}

@@ -1,0 +1,40 @@
+[2026-12-23T14:08:17Z] === Campaign 'puromycin_kinetics' (puro1) STARTED (PID=452176) ===
+[2026-12-23T14:08:17Z] Stage 01_plan: no tasks configured; advancing.
+[2026-12-23T14:08:17Z] --- Entering Stage 02_scientists (round 1, 2 task(s), max_workers=4) ---
+[2026-12-23T14:08:17Z] [mm_fit] Starting (stage=02_scientists, backend=shell).
+[2026-12-23T14:08:19Z] [mm_fit] Completed successfully.
+[2026-12-23T14:08:19Z] [interpret] Starting (stage=02_scientists, backend=agy).
+[2026-12-23T14:11:17Z] [interpret] Completed successfully.
+[2026-12-23T14:11:17Z] Upstream stage re-executed; invalidating Stage 03_qc checkpoints.
+[2026-12-23T14:11:17Z] --- Entering Stage 03_qc (round 1, 1 task(s), max_workers=2) ---
+[2026-12-23T14:11:17Z] [claude_audit] Starting (stage=03_qc, backend=external_handoff).
+[2026-12-23T14:11:17Z] [claude_audit] External handoff written to {run_dir}/03_qc/claude_audit_REQUEST.md; polling for {run_dir}/03_qc/claude_audit_DONE.json every 5s (no timeout).
+[2026-12-23T14:11:37Z] [claude_audit] Completed successfully.
+[2026-12-23T14:11:37Z] QC STOP: 3 unresolved issue(s); Stage 4 was not started.
+[2026-12-23T14:11:37Z]   - [claude_audit] overall_status=revise (claude_audit.json)
+[2026-12-23T14:11:37Z]   - [claude_audit] verdict=needs_rewording interpret claim 4: no lack of fit, pure SD=9.98.
+[2026-12-23T14:11:37Z]   - [claude_audit] verdict=needs_rewording interpret claim 5: 0.02 ppm is the only sub-Km concentration.
+[2026-12-23T14:11:37Z] Correct and re-audit, then run `lab-orchestrator resume puro1`, or accept with `lab-orchestrator resume puro1 --accept-qc "reason"`.
+[2026-12-23T14:11:52Z] === Campaign 'puromycin_kinetics' (puro1) RESUMED (PID=455812) ===
+[2026-12-23T14:11:52Z] Stage 01_plan: no tasks configured; advancing.
+[2026-12-23T14:11:52Z] --- Entering Stage 02_scientists (round 1, 2 task(s), max_workers=4) ---
+[2026-12-23T14:11:52Z] [mm_fit] Verified checkpoint on disk; skipping.
+[2026-12-23T14:11:52Z] [interpret] Verified checkpoint on disk; skipping.
+[2026-12-23T14:11:52Z] --- Entering Stage 03_qc (round 1, 1 task(s), max_workers=2) ---
+[2026-12-23T14:11:52Z] [claude_audit] Verified checkpoint on disk; skipping.
+[2026-12-23T14:11:52Z] QC round 1/2 blocked (3 issue(s)); starting revision round 2 for Stage 2 task(s): ['interpret', 'mm_fit']
+[2026-12-23T14:11:52Z] --- Entering Stage 02_scientists (round 2, 2 task(s), max_workers=4) ---
+[2026-12-23T14:11:52Z] [mm_fit] Starting (stage=02_scientists, backend=shell).
+[2026-12-23T14:11:54Z] [mm_fit] Completed successfully.
+[2026-12-23T14:11:54Z] [interpret] Starting (stage=02_scientists, backend=agy).
+[2026-12-23T14:15:08Z] [interpret] Completed successfully.
+[2026-12-23T14:15:08Z] Upstream stage re-executed; invalidating Stage 03_qc checkpoints.
+[2026-12-23T14:15:08Z] --- Entering Stage 03_qc (round 2, 1 task(s), max_workers=2) ---
+[2026-12-23T14:15:08Z] [claude_audit] Starting (stage=03_qc, backend=external_handoff).
+[2026-12-23T14:15:08Z] [claude_audit] External handoff written to {run_dir}/03_qc/claude_audit_REQUEST.md; polling for {run_dir}/03_qc/claude_audit_DONE.json every 5s (no timeout).
+[2026-12-23T14:15:13Z] [claude_audit] Completed successfully.
+[2026-12-23T14:15:13Z] Upstream stage re-executed; invalidating Stage 04_final checkpoints.
+[2026-12-23T14:15:13Z] --- Entering Stage 04_final (round 2, 1 task(s), max_workers=1) ---
+[2026-12-23T14:15:13Z] [report] Starting (stage=04_final, backend=agy).
+[2026-12-23T14:16:53Z] [report] Completed successfully.
+[2026-12-23T14:16:53Z] === Campaign 'puromycin_kinetics' (puro1) COMPLETED SUCCESSFULLY ===

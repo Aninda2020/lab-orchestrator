@@ -1,0 +1,58 @@
+{
+ "audited_tasks": [
+  "mm_fit",
+  "interpret"
+ ],
+ "auditor_family": "claude",
+ "overall_status": "pass",
+ "claims": [
+  {
+   "claim": "mm_fit: Vmax 212.68 (SE 6.61) treated, 160.28 (6.90) untreated; Km 0.0641 (0.0079) and 0.0477 (0.0083); F tests 25.52 (p 7.1e-5) for Vmax, 1.72 (p 0.21) for Km.",
+   "audited_task": "mm_fit",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "R nls gives the same estimates, standard errors and F tests."
+  },
+  {
+   "claim": "interpret claim 1: puromycin raises Vmax by 52.40 +/- 9.55, F(1,19)=25.52, p=7.08e-5.",
+   "audited_task": "interpret",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "Profile CI 31.34 to 73.09 and Wald CI 32.41 to 72.39 reproduced."
+  },
+  {
+   "claim": "interpret claim 2: Km difference +0.0164 +/- 0.0114 is not significant, p=0.206, and equality is not proven.",
+   "audited_task": "interpret",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "Profile CI -0.0104 to 0.0419 reproduced."
+  },
+  {
+   "claim": "interpret claim 3: no-effect model rejected; shared-Km model gives Vmax 208.63 and 166.60.",
+   "audited_task": "interpret",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "RSS, F and p values reproduced."
+  },
+  {
+   "claim": "interpret claim 4: no lack of fit, F(8,11)=1.21, p=0.376; pure SD 9.975; variances similar.",
+   "audited_task": "interpret",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "Reproduced in R: 9.975, F 1.207, p 0.3765; variance-ratio p 0.746."
+  },
+  {
+   "claim": "interpret claim 5: small n, one untreated replicate at 1.10 ppm; only 0.02 ppm is below untreated Km, 0.02 and 0.06 ppm are below treated Km.",
+   "audited_task": "interpret",
+   "verdict": "supported",
+   "evidence_file": "{project_dir}/data/puromycin.csv",
+   "evidence_lines": "2-24",
+   "notes": "Checked against the raw rows and the refitted Km values; correlations 0.765 and 0.777."
+  }
+ ]
+}

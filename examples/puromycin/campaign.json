@@ -1,0 +1,61 @@
+{
+  "campaign_name": "puromycin_kinetics",
+  "project_dir": ".",
+  "raw_data_paths": [
+    "data/puromycin.csv"
+  ],
+  "required_tools": [
+    "python3"
+  ],
+  "pip_packages": [
+    "numpy",
+    "scipy"
+  ],
+  "max_iterations": 2,
+  "max_retry_minutes": 10,
+  "external_poll_seconds": 5,
+  "stages": {
+    "02_scientists": [
+      {
+        "task_id": "mm_fit",
+        "backend": "shell",
+        "command": [
+          "python3",
+          "fit.py",
+          "data/puromycin.csv",
+          "{output_file}"
+        ],
+        "output_file": "02_scientists/mm_fit.json"
+      },
+      {
+        "task_id": "interpret",
+        "backend": "agy",
+        "depends_on": [
+          "mm_fit"
+        ],
+        "output_file": "02_scientists/interpret.json",
+        "prompt": "Question: does puromycin treatment change Vmax, Km, or both in this enzyme assay (rate in counts/min/min, substrate conc in ppm)? Read the raw table data/puromycin.csv and the fit in {scientists_dir}/mm_fit.json. Return one JSON object only: {\"claims\":[{\"id\":1,\"claim\":\"...\"}]} with 4 to 5 short, quantitative claims. State uncertainty and any limits."
+      }
+    ],
+    "03_qc": [
+      {
+        "task_id": "claude_audit",
+        "backend": "external_handoff",
+        "target_app": "Claude Science",
+        "instructions": "Refit from the raw table in independent code (R nls) and audit every claim from interpret and mm_fit.",
+        "expected_outputs": [
+          "{qc_dir}/claude_audit.json"
+        ]
+      }
+    ],
+    "04_final": [
+      {
+        "task_id": "report",
+        "backend": "agy",
+        "output_format": "text",
+        "output_file": "04_final/report.md",
+        "prompt": "Read {scientists_dir}/interpret.json, {scientists_dir}/mm_fit.json and {qc_dir}/claude_audit.json. Write a Markdown report of at most 150 words using only claims the audit marked supported: the question, the answer, one table of Vmax and Km with standard errors, and one limit. No em dashes. Return only the report."
+      }
+    ]
+  }
+}

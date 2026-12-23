@@ -1,7 +1,7 @@
 # lab-orchestrator 🧪
 
 <p align="center">
-  <img src="docs/assets/banner.png" alt="lab-orchestrator: a smiling flask with a bow tie conducts four stages. Plan, run, audit, report." width="100%">
+  <img src="docs/assets/banner.png" alt="lab-orchestrator: a smiling flask with a bow tie conducts four stages. Plan, run, audit, report. Long research campaigns that check their own work. Survives reboots, cross-model audits, stops on failed checks." width="100%">
 </p>
 
 <p align="center">
@@ -15,6 +15,7 @@
   <a href="#what-you-need">What you need</a> ·
   <a href="#installation">Install</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#see-it-work-a-real-example">Example</a> ·
   <a href="#how-it-fits-together">How it works</a> ·
   <a href="#stage-3-qc-stop-qc_blocked">QC stop</a> ·
   <a href="#cli-commands">Commands</a> ·
@@ -26,18 +27,21 @@
 
 **It uses your own AI tools.** It coordinates Gemini through Antigravity CLI (`agy`), Claude Science, Claude Code CLI (`claude`), and any command you can run in a shell. You install and sign in to these yourself. See [What you need](#what-you-need).
 
-**It stops when something is wrong.** A claim that fails its audit, or an audit that is missing or unreadable, holds the campaign before the report. Only a person may let it continue anyway.
+**Nobody grades their own work.** Claude checks what Gemini wrote, and Gemini checks what Claude wrote, always against the raw files.
+
+**It stops when something is wrong.** A claim that fails its audit, or an audit that is missing or unreadable, holds the campaign before the report. You can allow a few automatic rounds of revision. After that, only a person may let it continue anyway.
 
 **Small and easy to inspect.** The program itself is plain Python with no extra Python packages, and it saves everything as readable files in your project folder.
 
 <p align="center">
-  <img src="docs/assets/workflow.png" alt="Four stages. Plan splits the goal into tasks. Scientists run on Gemini, Claude Code, any shell command, or Claude Science. Audit rechecks every claim against the raw files. If everything passes, Report writes it up. Any problem stops the campaign until a person decides." width="100%">
+  <img src="docs/assets/workflow.png" alt="Four stages. Plan splits the goal into tasks. Scientists run on Gemini, Claude Code, any shell command, or Claude Science. Audit rechecks every claim against the raw files. If everything passes, Report writes it up. A problem can go back to the scientists for up to 10 optional revision rounds. If it is still there, the campaign waits for a person." width="100%">
 </p>
 
 | I want to | Start here |
 | :--- | :--- |
 | Check what to install and sign in to | [What you need](#what-you-need) |
 | Try it in five minutes, without AI tools | [Quickstart](#quickstart) |
+| See a real run, from data to report | [Example](#see-it-work-a-real-example) |
 | See which model does what | [Default model routing](#default-model-routing-policy) |
 | Know what happens when an audit fails | [Stage 3 QC stop](#stage-3-qc-stop-qc_blocked) |
 | Run something that takes days | [Disconnects and reboots](#disconnects-and-reboots) · [Checkpoints](#outputs-and-checkpoint-protection-resume_files) |
@@ -62,7 +66,7 @@
 | System | Status |
 | :--- | :--- |
 | Linux with `tmux` | Supported, and tested from start to finish |
-| macOS (with or without `tmux`) | Supported. Use `submit` with `tmux`, or `run` in the foreground without `tmux` |
+| macOS (with or without `tmux`) | Should work, but a full campaign is not tested on a Mac yet. Use `submit` with `tmux`, or `run` in the foreground without it |
 | Linux containers / SLURM / CI without `tmux` | Supported via `lab-orchestrator run` and `resume --foreground` |
 | Windows with WSL2 | Should work like Linux, but is not tested yet. Install and sign in to `agy` and `claude` inside WSL |
 | Native Windows without WSL2 | Not supported yet |
@@ -186,6 +190,25 @@ lab-orchestrator init-example --out ./example_campaign.json
 lab-orchestrator init-skill --out ./lab-orchestrator-skill
 ```
 
+## See it work: a real example
+
+**Question:** does the antibiotic puromycin change how an enzyme works? The data are 23 published measurements of reaction rate, from treated and untreated enzyme.
+
+<p align="center">
+  <img src="docs/assets/puromycin.png" alt="Reaction rate against substrate for treated and untreated enzyme. The treated curve levels off higher. Vmax is 212.7 treated and 160.3 untreated, p = 0.00007. Km is 0.064 and 0.048 ppm with overlapping intervals, p = 0.21." width="100%">
+</p>
+<p align="center"><sub>Shaded bands and bars are 95% confidence intervals.</sub></p>
+
+**Answer:** puromycin raises the enzyme's top speed (Vmax) by about a third. The change in Km, the substrate level that gives half that speed, is not significant, but there are too few data to say that Km stays the same.
+
+A script fitted the data, Gemini interpreted the fit, and Claude refitted everything in different software (R) to check each claim. **Two of Gemini's details were wrong, so the campaign stopped before the report.** Gemini corrected them, the second audit passed, and only then was the report written. The whole run took about 9 minutes.
+
+<p align="center">
+  <img src="docs/assets/revision.png" alt="Round 1: four claims pass and two fail. The replicate SD is 9.97, not 9.98, and 0.06 ppm is below Km too. The campaign is qc_blocked and no report is written. Gemini revises using the feedback. Round 2: all six claims are supported, and the report is written." width="100%">
+</p>
+
+Everything is in [`examples/puromycin`](examples/puromycin): the data, the campaign file, both audits, and the [final report](examples/puromycin/results/report.md).
+
 ## How it fits together
 
 A **campaign** is one JSON file that lists **tasks** in up to four stages. Each stage starts when the one before it has finished. Scientist and audit tasks can run side by side.
@@ -204,25 +227,28 @@ Leave out any stage you do not need. Without an audit stage, though, nothing is 
 
 ```mermaid
 flowchart TD
-    U["Researcher (Claude Science / Antigravity / SSH)"] --> HS1["Tier 1: Head Scientist / Router (01_plan)"]
-    HS1 -->|"lab-orchestrator submit (detached tmux, timeout=None)"| ORCH["State Machine (spec.json + atomic state.json + logs)"]
+    U["You: Claude Science, Antigravity, or SSH"] --> P["1. Plan<br/>01_plan"]
+    P -->|"submit or run"| O["lab-orchestrator<br/>spec.json, state.json, logs"]
+    O --> S1["Gemini<br/>agy"]
+    O --> S2["Any command<br/>shell"]
+    O --> S3["Claude Science<br/>external_handoff"]
+    S1 & S2 & S3 --> W["2. Results<br/>02_scientists"]
+    W --> Q1["3. Claude audits Gemini and shell work"]
+    W --> Q2["3. Gemini audits Claude work"]
+    Q1 & Q2 --> D{"Every claim supported?"}
+    D -->|yes| R["4. Report<br/>04_final"]
+    D -->|"revise"| O
+    D -->|"still a problem"| H["qc_blocked<br/>a person decides"]
+    R -->|collect| U
 
-    ORCH --> S1["Tier 2 Scientist: Gemini / Antigravity (agy -p)"]
-    ORCH --> S2["Tier 2 Scientist: Native Compute (shell: IQ-TREE, AleRax, Foldseek, PyMOL)"]
-    ORCH --> S3["Tier 2 Scientist: Managed Bio-Models (external_handoff: Claude Science)"]
-
-    S1 --> DATA[("Shared Raw Data + 02_scientists/")]
-    S2 --> DATA
-    S3 --> DATA
-
-    DATA --> QC1["Tier 3 QC: Claude Science Reviewer (audits agy & shell)"]
-    DATA --> QC2["Tier 3 QC: Gemini / agy Auditor (audits Claude)"]
-
-    QC1 --> QCS["03_qc/qc_summary.json (supported / needs_rewording / unsupported)"]
-    QC2 --> QCS
-
-    QCS --> FIN["Tier 4: Final Presenter (04_final: report, .ipynb, figures, slides)"]
-    FIN -->|"lab-orchestrator collect"| U
+    classDef go fill:#12302A,stroke:#3FD6BB,color:#EDF5F2
+    classDef gem fill:#1D2347,stroke:#A6B0FF,color:#EDF5F2
+    classDef cla fill:#33260F,stroke:#FFC266,color:#EDF5F2
+    classDef base fill:#14211E,stroke:#7C8F88,color:#EDF5F2
+    class R,O,S2 go
+    class S1,Q2 gem
+    class S3,Q1,H cla
+    class U,P,W,D base
 ```
 
 </details>
@@ -230,10 +256,12 @@ flowchart TD
 ### Disconnects and reboots
 
 <p align="center">
-  <img src="docs/assets/resume.png" alt="Submit starts the campaign in tmux. After you disconnect, tasks keep running. If the computer reboots, progress is on disk. One resume command continues and skips finished tasks. Collect shows the checked results." width="100%">
+  <img src="docs/assets/resume.png" alt="Submit starts the campaign in tmux. After you disconnect, tasks keep running. If the computer reboots, progress is on disk. One resume command continues and skips finished tasks. Collect shows the checked results. When it waits, status tells you why: qc_blocked, quota_paused, or awaiting_external." width="100%">
 </p>
 
-The campaign runs inside `tmux` on the computer where you submitted it, so closing your SSH session does not stop it. A reboot does. Afterwards, run `lab-orchestrator resume <job_id>`. Finished tasks are skipped, and interrupted ones start again.
+With `submit`, the campaign runs inside `tmux` on the computer where you submitted it, so closing your SSH session does not stop it. A reboot does. Afterwards, run `lab-orchestrator resume <job_id>`. Finished tasks are skipped, and interrupted ones start again.
+
+With `run`, the campaign lives in your terminal. Closing the terminal stops it cleanly, and `resume` continues it. To keep it going without `tmux`, start it with `nohup`.
 
 ### Backends
 
@@ -286,9 +314,9 @@ By default, `lab-orchestrator` keeps **Gemini models strictly on `agy`** and **C
 ## Stage 3 QC stop (`qc_blocked`)
 
 <p align="center">
-  <img src="docs/assets/status.png" alt="Terminal output of the status command. The campaign is qc_blocked with 2 unresolved issues, and the report stage is still pending." width="100%">
+  <img src="docs/assets/status.png" alt="Terminal output of the status command for the puromycin example. The campaign is qc_blocked with 3 unresolved issues, and the report is still pending." width="100%">
 </p>
-<p align="center"><sub>Real output from a small test campaign with made-up claims. Some lines and columns are left out.</sub></p>
+<p align="center"><sub>Real <code>status</code> output from the <a href="examples/puromycin">example</a>, replayed with its saved AI answers. Some lines and columns are left out.</sub></p>
 
 Stage 4 starts only if every audit passes. Otherwise the campaign stops with status `qc_blocked`, and `lab-orchestrator status <job_id>` lists each problem. Any of these stops it:
 
@@ -296,6 +324,7 @@ Stage 4 starts only if every audit passes. Otherwise the campaign stops with sta
 - an audit whose `overall_status` is not `pass`
 - a missing, unreadable, or ambiguous audit, or one with no claims
 - a Stage 2 task that no audit lists in `audited_tasks`
+- a Gemini or Claude result audited only by its own family
 
 This is a finding to act on, not a crash. You have two ways to continue:
 
@@ -336,9 +365,13 @@ The reason and the accepted problems are recorded in `state.json` and shown by `
 
 ### Keep the auditor independent (enforced by default)
 
+<p align="center">
+  <img src="docs/assets/independence.png" alt="Claude may audit Gemini, and Gemini may audit Claude. Gemini auditing Gemini is stopped, even with a script beside it. A script-only check is allowed." width="100%">
+</p>
+
 By default (`"enforce_cross_model_qc": true`), `lab-orchestrator` records each task's `author_family` (`gemini`, `claude`, `shell`, or `external`) and **blocks at `qc_blocked` (`same_model_family_audit`)** if a Stage 2 LLM task (`gemini` or `claude`) is audited only by the same model family in Stage 3. Have Claude audit Gemini's work and Gemini audit Claude's, as in the [default model routing](#default-model-routing-policy) and the example from `init-example`. Set `"enforce_cross_model_qc": false` in `spec.json` only if you intentionally want single-family review.
 
-**How each task's family is decided.** `agy` tasks count as `gemini` (or `claude` for an opted-in `claude-*` model), and `claude_cli` tasks count as `claude`. These two cannot be relabelled. A `shell` task counts as `shell` unless it sets `model_family`. An `external_handoff` task uses `model_family` if set, then its `target_app` (recognizing Claude/Anthropic/Opus/Sonnet/Haiku as `claude` and Gemini/Antigravity as `gemini`, while any other app name counts as `external`). An `external_handoff` auditor whose family is not already fixed as `claude` or `gemini` may declare its family with `"auditor_family"` in its audit file. Set `"target_app": "Claude Science"` on Claude Science handoffs so the check knows who did the work. Adding a `shell` check beside a same-family LLM auditor does not clear `same_model_family_audit`, whereas deterministic `shell`-only audits remain allowed. Each task's executed family is saved when it runs, so editing `spec.json` cannot relabel an existing audit without re-running it.
+**How each task's family is decided.** `agy` tasks count as `gemini` (or `claude` for an opted-in `claude-*` model), and `claude_cli` tasks count as `claude`. These two cannot be relabelled. A `shell` task counts as `shell` unless it sets `model_family`. An `external_handoff` task uses `model_family` if set, then its `target_app` (recognizing Claude/Anthropic/Opus/Sonnet/Haiku/Fable as `claude` and Gemini/Antigravity as `gemini`, while any other app name counts as `external`). An `external_handoff` auditor whose family is not already fixed as `claude` or `gemini` may declare its family with `"auditor_family"` in its audit file. Set `"target_app": "Claude Science"` on Claude Science handoffs so the check knows who did the work. Adding a `shell` check beside a same-family LLM auditor does not clear `same_model_family_audit`, whereas deterministic `shell`-only audits remain allowed. Each task's executed family is saved when it runs, so editing `spec.json` cannot relabel an existing audit without re-running it.
 
 ### Bounded QC revision loop (`max_iterations`)
 
