@@ -2920,6 +2920,25 @@ class TestWindowsNative(unittest.TestCase):
                 out = run_ps(f"[string][char]0x394; $a = {py} 'print(chr(0x3bc))'; $a").stdout
                 self.assertEqual(out.split(), ["\u0394".encode("utf-8"), "\u03bc".encode("utf-8")])
 
+    def test_windows_background_runner_has_no_visible_window(self) -> None:
+        # The python.exe of a virtual environment only starts the real interpreter as a child process. That child
+        # must inherit an invisible console, otherwise Windows opens a window whose closing stops the campaign.
+        self.assertFalse(core._win_background_flags() & 0x00000008, "DETACHED_PROCESS must not be used")
+        env_dir = self.root / "venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(env_dir)], check=True, timeout=120)
+        out = self.root / "window.txt"
+        code = (
+            "import ctypes,sys; k=ctypes.windll.kernel32; u=ctypes.windll.user32; "
+            "k.GetConsoleWindow.restype=ctypes.c_void_p; u.IsWindowVisible.argtypes=[ctypes.c_void_p]; h=k.GetConsoleWindow(); "
+            "open(sys.argv[1],'w').write(str(bool(h and u.IsWindowVisible(h)))+' '+str(sys.prefix!=sys.base_prefix))"
+        )
+        proc = subprocess.Popen(
+            [str(env_dir / "Scripts" / "python.exe"), "-c", code, str(out)], creationflags=core._win_background_flags(),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        proc.wait(timeout=60)
+        self.assertEqual(out.read_text(encoding="utf-8"), "False True")
+
     def test_windows_agy_is_found_in_its_default_install_folder(self) -> None:
         exe = self.root / "agy" / "bin" / "agy.exe"
         exe.parent.mkdir(parents=True)
@@ -2999,6 +3018,7 @@ class TestSetupCommand(unittest.TestCase):
         if os.name == "nt":  # elsewhere tmux is also required, and it is absent from the empty PATH
             self.assertEqual(rc, 0, out)
             self.assertIn("Setup is complete except for sign-in", out)
+        self.assertNotIn("to install the Antigravity CLI", out)
         self.assertIn("agy_cli                    OK", out)
 
     def test_setup_never_installs_without_approval_and_reports_failures(self) -> None:

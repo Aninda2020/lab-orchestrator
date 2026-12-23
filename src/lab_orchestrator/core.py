@@ -4167,6 +4167,16 @@ def spawn_tmux_runner(run_dir: Path, job_id: str, resume: bool = False) -> str:
     return session_name
 
 
+def _win_background_flags() -> int:
+    """Creation flags for the hidden background runner, which keeps running after its terminal closes.
+
+    CREATE_NO_WINDOW gives the runner its own invisible console. DETACHED_PROCESS must not be added: it leaves the
+    process without any console, so the `python.exe` launcher of a virtual environment makes Windows open a visible
+    console window for the real interpreter, and closing that window would stop the campaign.
+    """
+    return getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def spawn_detached_windows_runner(run_dir: Path, job_id: str, resume: bool = False) -> str:
     """Spawn a detached background orchestrator process on native Windows without tmux."""
     py_exe = sys.executable
@@ -4186,11 +4196,7 @@ def spawn_detached_windows_runner(run_dir: Path, job_id: str, resume: bool = Fal
 
     boot_log = run_dir / "logs" / "_orchestrator_boot.log"
     boot_log.parent.mkdir(parents=True, exist_ok=True)
-    flags = (
-        getattr(subprocess, "DETACHED_PROCESS", 0)
-        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    )
+    flags = _win_background_flags()
     breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
     with open(boot_log, "a", encoding="utf-8") as boot_fh:
         try:
@@ -4750,6 +4756,8 @@ def run_preflight(
 
     # Optional safe auto-installation
     if install_missing and missing_installable:
+        # Actions noted so far describe the state before installation. After it, only the new check's own actions apply.
+        actions_before_install = len(manual_actions)
         plan_cmds: List[Tuple[str, List[str], List[Dict[str, str]]]] = []
         pip_items = [m for m in missing_installable if m["kind"] == "pip"]
         conda_items = [m for m in missing_installable if m["kind"] == "conda"]
@@ -4840,7 +4848,9 @@ def run_preflight(
                     require_ai_clis=require_ai_clis,
                 )
                 recheck["installed"] = installed
-                recheck["manual_actions"] = list(dict.fromkeys(manual_actions + recheck["manual_actions"]))
+                recheck["manual_actions"] = list(
+                    dict.fromkeys(manual_actions[actions_before_install:] + recheck["manual_actions"])
+                )
                 return recheck
 
     ok = not any(c["blocking"] for c in checks)

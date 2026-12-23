@@ -68,7 +68,7 @@ The package has no third-party Python dependencies.
 | :--- | :--- | :--- |
 | Linux | `submit` (`tmux`), `run` | Fully supported. Automated tests and complete AI campaigns |
 | Linux containers, SLURM, and CI | `run`, `resume --foreground` | Supported without `tmux` |
-| Windows (native) | `submit` (detached process), `run` | Supported. Automated tests only. A complete AI campaign has not yet been validated |
+| Windows (native) | `submit` (detached process), `run` | Fully supported. Automated tests and a complete AI campaign |
 | Windows with WSL2 | As for Linux | Expected to be compatible. Not yet validated |
 | macOS | `submit` (`tmux`), `run` | Supported. Automated tests only. A complete AI campaign has not yet been validated |
 
