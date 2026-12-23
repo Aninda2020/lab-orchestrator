@@ -225,6 +225,8 @@ HEARTBEAT_INTERVAL_SEC = 15
 STATE_SAVE_WIN_RETRY_SEC = 300.0
 # Windows: heartbeats are best-effort and must not stall the worker loop
 HEARTBEAT_WIN_RETRY_SEC = 2.0
+# Windows: once a stop is requested, all intermediate saves together may wait this long, and the final save as long again
+STOP_SAVE_WIN_RETRY_SEC = 2.0
 DEFAULT_EXTERNAL_POLL_SEC = 30
 
 # Patterns indicating transient API/network/quota failures eligible for unlimited retry
@@ -321,13 +323,13 @@ def atomic_write_text(
     path: Path,
     content: str,
     win_retry_sec: float = 5.0,
-    abort_check: Optional[Callable[[], bool]] = None,
+    stop_deadline: Optional[Callable[[], Optional[float]]] = None,
     on_wait: Optional[Callable[[], None]] = None,
 ) -> None:
     """Write `content` atomically. On Windows, retry a locked destination for up to `win_retry_sec`.
 
-    If `abort_check()` becomes true while waiting (for example after Ctrl+C or `cancel`), the remaining
-    wait is shortened to about 2 seconds so a stop request is never held up by a long file lock.
+    `stop_deadline()` returns None normally, or a `time.monotonic()` deadline once a stop was requested (Ctrl+C
+    or `cancel`). The wait then ends at that deadline, so a long file lock never holds up a stop request.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -346,18 +348,14 @@ def atomic_write_text(
                 except Exception:
                     pass
             deadline = time.monotonic() + max(0.2, float(win_retry_sec))
-            aborting = False
             attempt = 0
             while time.monotonic() < deadline:
                 attempt += 1
                 time.sleep(min(0.15, 0.02 * attempt))
-                if not aborting and abort_check is not None:
-                    try:
-                        aborting = bool(abort_check())
-                    except Exception:
-                        aborting = False
-                    if aborting:
-                        deadline = min(deadline, time.monotonic() + 2.0)
+                if stop_deadline is not None:
+                    stop_at = stop_deadline()
+                    if stop_at is not None:
+                        deadline = min(deadline, stop_at)
                 try:
                     os.replace(tmp_name, path)
                     replaced = True
@@ -894,6 +892,27 @@ def safe_powershell_substitute(template: str, variables: Dict[str, str]) -> str:
     return result
 
 
+def wrap_powershell_command(body: str) -> str:
+    """Wrap a PowerShell task so that it exits with its last native program's code and prints UTF-8.
+
+    Windows PowerShell 5.1 sets `$?` to False when a native program that exited 0 wrote to a redirected stderr
+    (`2>`, `2>&1`). That counts as success, while a failed cmdlet or `throw` still exits 1.
+    """
+    return (
+        "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { $Error.Clear() }\n"
+        "$global:LASTEXITCODE = 0\n"
+        f"{body}\n"
+        "$__lo_ok = $?\n"
+        "$__lo_lec = $LASTEXITCODE\n"
+        "if (-not $__lo_ok) {\n"
+        "  if ($__lo_lec -is [int] -and $__lo_lec -ne 0) { exit $__lo_lec }\n"
+        "  if ($__lo_lec -eq 0 -and $Error.Count -gt 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') { exit 0 }\n"
+        "  exit 1\n"
+        "}\n"
+        "exit 0"
+    )
+
+
 def _resolve_windows_cmd_shim(exe_path: str) -> Optional[List[str]]:
     """Unwrap a Windows .cmd/.bat launcher into a direct argv that bypasses cmd.exe argument parsing.
 
@@ -916,14 +935,16 @@ def _resolve_windows_cmd_shim(exe_path: str) -> Optional[List[str]]:
         return None
     # Accept only the two launch-line shapes that npm's cmd-shim writes:
     #   "%dp0%\path\tool.exe"   %*
-    #   [endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ] "%_prog%"|"%dp0%\node.exe"|node  "%dp0%\path\cli.js" %*
+    #   [endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & [set PATHEXT=%PATHEXT:;.JS;=;% & ]]
+    #       "%_prog%"|"%dp0%\node.exe"|node  "%dp0%\path\cli.js" %*
     dp0 = r'%(?:dp0%|~dp0)[\\/]'
     exe_line_re = re.compile(
         r'^\s*@?"' + dp0 + r'([^"\r\n]+?\.exe)"\s+%\*\s*$',
         flags=re.IGNORECASE,
     )
     node_line_re = re.compile(
-        r'^\s*(?:endLocal\s*&\s*goto\s+#_undefined_#\s+2>NUL\s*\|\|\s*title\s+%COMSPEC%\s*&\s*)?@?'
+        r'^\s*(?:endLocal\s*&\s*goto\s+#_undefined_#\s+2>NUL\s*\|\|\s*title\s+%COMSPEC%\s*&\s*'
+        r'(?:set\s+PATHEXT=%PATHEXT:;\.JS;=;%\s*&\s*)?)?@?'
         r'(?:"%_prog%"|"' + dp0 + r'node\.exe"|node)\s+"' + dp0 + r'([^"\r\n]+?\.(?:js|mjs|cjs))"\s+%\*\s*$',
         flags=re.IGNORECASE,
     )
@@ -2277,6 +2298,7 @@ class CampaignRunner:
         self.state: Dict[str, Any] = read_json(self.state_path)
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
+        self._stop_save_deadline: Optional[float] = None
         self.active_procs: Dict[str, subprocess.Popen] = {}
         self.resume = resume
         if _sync_spec_tasks_to_state(self.spec, self.state, self.run_dir):
@@ -2290,41 +2312,72 @@ class CampaignRunner:
                 fh.write(line)
                 fh.flush()
 
-    def _persist_state_locked(self, win_retry_sec: float) -> None:
-        """Write state.json (caller holds self.lock). On Windows, wait up to `win_retry_sec` for transient locks,
-        but only about 2 more seconds once a stop (Ctrl+C, SIGTERM, or `cancel`) has been requested."""
+    def _persist_state_locked(self, win_retry_sec: float) -> bool:
+        """Write state.json (caller holds self.lock) and return True, waiting out transient Windows file locks.
 
-        def _note_wait() -> None:
+        Once a stop (Ctrl+C, SIGTERM, or `cancel`) is requested, all saves share one short time budget, and a save
+        that still finds the file locked returns False instead of raising: progress stays in memory for the final save.
+        """
+
+        def _note(msg: str) -> None:
             # Caller already holds self.lock, so append to the log directly (self.log would deadlock).
-            if win_retry_sec <= HEARTBEAT_WIN_RETRY_SEC:
-                return
             try:
                 self.orch_log.parent.mkdir(parents=True, exist_ok=True)
                 with open(self.orch_log, "a", encoding="utf-8") as fh:
-                    fh.write(
-                        f"[{utc_now_iso()}] WARNING: state.json is locked by another program; "
-                        f"waiting up to {int(win_retry_sec)} s to save progress.\n"
-                    )
+                    fh.write(f"[{utc_now_iso()}] WARNING: {msg}\n")
             except OSError:
                 pass
 
-        atomic_write_text(
-            self.state_path,
-            json.dumps(self.state, indent=2, sort_keys=False) + "\n",
-            win_retry_sec=win_retry_sec,
-            abort_check=self._stop_requested,
-            on_wait=_note_wait,
-        )
+        def _note_wait() -> None:
+            if win_retry_sec > HEARTBEAT_WIN_RETRY_SEC and not self._stop_requested():
+                _note(
+                    "state.json is locked by another program; "
+                    f"waiting up to {int(win_retry_sec)} s to save progress."
+                )
+
+        try:
+            atomic_write_text(
+                self.state_path,
+                json.dumps(self.state, indent=2, sort_keys=False) + "\n",
+                win_retry_sec=win_retry_sec,
+                stop_deadline=self._stop_deadline,
+                on_wait=_note_wait,
+            )
+            return True
+        except PermissionError:
+            if not self._stop_requested():
+                raise
+            _note("state.json is still locked by another program while stopping; progress was not saved yet.")
+            return False
 
     def _stop_requested(self) -> bool:
         return self.stop_event.is_set() or (self.run_dir / ".cancelling").exists()
 
-    def save_state(self) -> None:
+    def _stop_deadline(self) -> Optional[float]:
+        """Shared deadline for state.json waits after a stop request, or None while the campaign is running."""
+        if not self._stop_requested():
+            return None
+        if self._stop_save_deadline is None:
+            self._stop_save_deadline = time.monotonic() + STOP_SAVE_WIN_RETRY_SEC
+        return self._stop_save_deadline
+
+    def save_state(self) -> bool:
         with self.lock:
             now = utc_now_iso()
             self.state["updated_at"] = now
             self.state["heartbeat_at"] = now
-            self._persist_state_locked(STATE_SAVE_WIN_RETRY_SEC)
+            return self._persist_state_locked(STATE_SAVE_WIN_RETRY_SEC)
+
+    def _save_final_state(self) -> bool:
+        """Save the campaign's last status, with a fresh short wait if a stop was requested. Log it if that fails."""
+        self._stop_save_deadline = None
+        if self.save_state():
+            return True
+        self.log(
+            "WARNING: Campaign stopped, but its final status could not be saved because state.json is locked. "
+            f"Close the program using it, then run `lab-orchestrator resume {self.state['job_id']}`."
+        )
+        return False
 
     def update_task(self, task_id: str, **fields: Any) -> None:
         with self.lock:
@@ -2549,6 +2602,10 @@ class CampaignRunner:
             env.update({k: str(v) for k, v in env_extra.items()})
         proc_token = f"{self.state['job_id']}:{task_id}:{uuid.uuid4().hex[:8]}"
         env["LAB_ORCH_TASK_TOKEN"] = proc_token
+        if os.name == "nt":
+            # Task logs are read as UTF-8, but Python on Windows writes piped output in the legacy code page
+            # and crashes on characters such as Greek letters. A value set by the user is kept.
+            env.setdefault("PYTHONIOENCODING", "utf-8")
 
         log_path.parent.mkdir(parents=True, exist_ok=True)
         captured_stdout_chunks: List[str] = []
@@ -2947,21 +3004,7 @@ class CampaignRunner:
                 cmd = [sh_exe, "-lc", safe_shell_substitute(str(raw_cmd), base_vars)]
             else:
                 ps_body = safe_powershell_substitute(str(raw_cmd), base_vars)
-                # Exit with the last native program's code. Windows PowerShell 5.1 sets $? to False when a
-                # native program that exited 0 wrote to a redirected stderr (`2>`, `2>&1`); treat that as success.
-                ps_wrapped = (
-                    "$global:LASTEXITCODE = 0\n"
-                    f"{ps_body}\n"
-                    "$__lo_ok = $?\n"
-                    "$__lo_lec = $LASTEXITCODE\n"
-                    "if (-not $__lo_ok) {\n"
-                    "  if ($__lo_lec -is [int] -and $__lo_lec -ne 0) { exit $__lo_lec }\n"
-                    "  if ($__lo_lec -eq 0 -and $Error.Count -gt 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') { exit 0 }\n"
-                    "  exit 1\n"
-                    "}\n"
-                    "exit 0"
-                )
-                cmd = [sh_exe, "-NoProfile", "-NonInteractive", "-Command", ps_wrapped]
+                cmd = [sh_exe, "-NoProfile", "-NonInteractive", "-Command", wrap_powershell_command(ps_body)]
         else:
             cmd = ["bash", "-lc", safe_shell_substitute(str(raw_cmd), base_vars)]
 
@@ -3821,8 +3864,8 @@ class CampaignRunner:
                         t["pid_starttime"] = None
                         t["boot_id"] = None
                         t["proc_token"] = None
-            self.save_state()
-            self.log("Campaign cancelled cleanly.")
+            if self._save_final_state():
+                self.log("Campaign cancelled cleanly.")
             return False, ran_any, 130
 
         any_real_fail = any(self.state["tasks"][t["task_id"]]["status"] == "failed" for t in tasks)
@@ -4027,7 +4070,8 @@ class CampaignRunner:
                 self.state["current_stage"] = "completed"
                 self.state["orchestrator_pid"] = None
                 self.state["orchestrator_pid_starttime"] = None
-            self.save_state()
+            if not self._save_final_state():
+                return 130
             self.log(f"=== Campaign '{self.spec['campaign_name']}' ({self.state['job_id']}) COMPLETED SUCCESSFULLY ===")
             return 0
         except Exception as exc:

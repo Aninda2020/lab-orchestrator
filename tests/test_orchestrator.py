@@ -1950,6 +1950,13 @@ class TestV020Features(unittest.TestCase):
             [Path(x).resolve() for x in res_node],
             [(shim_root / "node.exe").resolve(), (shim_root / "node_modules" / "cc" / "cli.js").resolve()],
         )
+        # Newest npm template (cmd-shim 9) also removes .JS from PATHEXT on the launch line
+        node_shim.write_text(
+            '@ECHO off\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n)\r\n'
+            'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\\node_modules\\cc\\cli.js" %*\r\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(core._resolve_windows_cmd_shim(str(node_shim)), res_node)
         # Arbitrary or escaping launchers are refused
         (shim_root / "evil.cmd").write_text('@echo off\r\n"%dp0%\\..\\outside.exe" %*\r\n', encoding="utf-8")
         self.assertIsNone(core._resolve_windows_cmd_shim(str(shim_root / "evil.cmd")))
@@ -1966,6 +1973,8 @@ class TestV020Features(unittest.TestCase):
             'node --max-old-space-size=8192 "%dp0%\\cli.js" %*',
             '"%dp0%\\rt.exe" "%dp0%\\cli.js" %*',
             '"%~dp0\\..\\x\\rt.exe" %*',
+            'title %COMSPEC% & set NODE_OPTIONS=--x & "%_prog%"  "%dp0%\\cli.js" %*',
+            'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=.EXE & "%_prog%"  "%dp0%\\cli.js" %*',
             'REM "%dp0%\\rt.exe" %*',
             ':: "%dp0%\\rt.exe" %*',
         ):
@@ -2025,13 +2034,16 @@ class TestWindowsNative(unittest.TestCase):
     """End-to-end verification of native Windows process identity, Job Objects, locking, shell, and detached runs."""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="lo_win_")
+        self._tmp = tempfile.TemporaryDirectory(prefix="lo_win_", ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name).resolve()
         self.orch_home = self.root / "orch_home"
         self.src_dir = str(Path(core.__file__).resolve().parents[1])
         self.env = os.environ.copy()
         self.env["LAB_ORCH_HOME"] = str(self.orch_home)
         self.env["PYTHONPATH"] = self.src_dir
+        # Use Python's default Windows encodings, not the developer's own settings
+        self.env.pop("PYTHONUTF8", None)
+        self.env.pop("PYTHONIOENCODING", None)
         self._p1 = mock.patch.object(core, "ORCHESTRATOR_HOME", self.orch_home)
         self._p2 = mock.patch.object(core, "JOBS_INDEX_PATH", self.orch_home / "jobs_index.json")
         self._p1.start()
@@ -2724,6 +2736,7 @@ class TestWindowsNative(unittest.TestCase):
             res = subprocess.run(
                 [ps_exe, "-NoProfile", "-NonInteractive", "-Command", prelude + body],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             got = json.loads(log.read_text(encoding="utf-8").splitlines()[0]) if log.exists() else None
             if got != expected:
@@ -2863,9 +2876,77 @@ class TestWindowsNative(unittest.TestCase):
                 core._win_terminate_pid(long_pid)
         # SIGINT fires about 7 s after launch; the worker must stop well before the 30 s lock window ends
         self.assertLess(stopped_after, 20.0, f"worker stopped {stopped_after:.1f} s after the lock began")
-        self.assertIn(runner.returncode, (130, 1))
+        self.assertEqual(runner.returncode, 130)
         log_txt = (run_sig / "logs" / "_orchestrator.log").read_text(encoding="utf-8")
         self.assertIn("state.json is locked", log_txt)
+
+    def test_windows_powershell_wrapper_in_every_installed_powershell(self) -> None:
+        # Runs in Windows PowerShell 5.1 (powershell.exe) as well as PowerShell 7 (pwsh.exe) where installed
+        shells = [p for p in (shutil.which("powershell.exe"), shutil.which("pwsh.exe")) if p]
+        self.assertTrue(shells, "no PowerShell found")
+        py = f"& '{sys.executable}' -c"
+        err = self.root / "e.txt"
+        env = dict(self.env, PYTHONIOENCODING="utf-8")
+        cases = [
+            ("native exit 75", f"{py} 'raise SystemExit(75)'", 75),
+            ("native exit 0", f"{py} 'pass'", 0),
+            ("stderr to file, exit 0", f"{py} 'import sys; sys.stderr.write(str(1))' 2> '{err}'", 0),
+            ("many stderr lines, exit 0", f"{py} 'import sys; [print(i, file=sys.stderr) for i in range(50)]' 2> '{err}'", 0),
+            ("stderr merged, exit 0", f"{py} 'import sys; sys.stderr.write(str(1))' 2>&1", 0),
+            ("stderr to file, exit 3", f"{py} 'import sys; sys.stderr.write(str(1)); sys.exit(3)' 2> '{err}'", 3),
+            ("cmdlet failure", "Get-Item 'no_such_file_here'", 1),
+            ("redirected stderr, then cmdlet failure", f"{py} 'import sys; sys.stderr.write(str(1))' 2> '{err}'; Get-Item 'no_such_file_here'", 1),
+            ("redirected stderr, then hidden cmdlet failure", f"{py} 'import sys; sys.stderr.write(str(1))' 2> '{err}'; Get-Item 'no_such_file_here' -ErrorAction SilentlyContinue", 1),
+            ("throw", "throw 'x'", 1),
+            ("explicit exit", "exit 7", 7),
+            ("syntax error", "if (", 1),
+        ]
+        for ps_exe in shells:
+            def run_ps(body: str) -> "subprocess.CompletedProcess[bytes]":
+                return subprocess.run(
+                    [ps_exe, "-NoProfile", "-NonInteractive", "-Command", core.wrap_powershell_command(body)],
+                    env=env, cwd=str(self.root), stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+
+            if b"probe" not in run_ps("'probe'").stdout:
+                continue  # a placeholder powershell.exe that runs nothing
+            for name, body, expected in cases:
+                with self.subTest(shell=ps_exe, case=name):
+                    res = run_ps(body)
+                    self.assertEqual(res.returncode, expected, res.stderr.decode("utf-8", errors="replace")[-400:])
+            with self.subTest(shell=ps_exe, case="UTF-8 output"):
+                # From PowerShell itself, and from a native program captured by PowerShell
+                out = run_ps(f"[string][char]0x394; $a = {py} 'print(chr(0x3bc))'; $a").stdout
+                self.assertEqual(out.split(), ["\u0394".encode("utf-8"), "\u03bc".encode("utf-8")])
+
+    def test_windows_stop_during_lock_keeps_finished_work(self) -> None:
+        # A task that finished while state.json was locked stays finished after a stop, and is not run again
+        run_dir = self.root / "_orchestration" / "win_keep"
+        for sub in ("logs", "01_plan", "02_scientists", "03_qc", "04_final"):
+            (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        spec = core.normalize_spec({
+            "campaign_name": "win_keep",
+            "project_dir": str(self.root),
+            "stages": {"02_scientists": [{"task_id": "s1", "backend": "shell", "command": [sys.executable, "-c", "pass"]}]},
+        })
+        core.atomic_write_json(run_dir / "spec.json", spec)
+        core.atomic_write_json(run_dir / "state.json", core.make_initial_state(spec, "win_keep", run_dir, "foreground"))
+        runner = core.CampaignRunner(run_dir)
+        with open(run_dir / "state.json", "r", encoding="utf-8"):
+            runner.stop_event.set()
+            t0 = time.monotonic()
+            for _ in range(5):
+                runner.update_task("s1", status="done")  # must neither raise nor wait 2 s each time
+            waited = time.monotonic() - t0
+            self.assertLess(waited, 5.0)
+            self.assertFalse(runner._save_final_state())
+        self.assertEqual(core.read_json(run_dir / "state.json")["tasks"]["s1"]["status"], "pending")
+        self.assertTrue(runner._save_final_state())
+        self.assertEqual(core.read_json(run_dir / "state.json")["tasks"]["s1"]["status"], "done")
+        log_txt = (run_dir / "logs" / "_orchestrator.log").read_text(encoding="utf-8")
+        self.assertIn("lab-orchestrator resume win_keep", log_txt)
+        self.assertNotIn("waiting up to 300 s", log_txt)
 
 
 if __name__ == "__main__":
